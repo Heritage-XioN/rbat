@@ -16,8 +16,11 @@
 //! - [`RuleMeta`]: Rule metadata including namespace, authors, MITRE ATT&CK techniques, and severity
 //! - [`RuleScope`]: Canonical static evaluation tier assigned to a rule (`file`, `function`, `basic block`, `instruction`)
 //! - [`RuleCondition`]: Untagged AST node representing boolean logic, feature assertions, and localized scopes
+//! - [`MatchContext`]: Virtual memory address and disassembly triage context for a matched rule condition
+//! - [`RuleMatch`]: Security rule match pairing rule metadata ([`RuleMeta`]) with discovered virtual addresses and triage details ([`MatchContext`])
 //! - [`CapaCharacteristic`]: Strongly-typed enumeration of Mandiant Capa and binary heuristics characteristics
 //! - [`StringOrVec`]: Deserialization helper accepting either a scalar string or a string vector
+//! - [`for_each_candidate!`]: Zero-overhead macro iterating over candidate items when constrained, or all items when unconstrained
 //!
 //! ## Overview
 //!
@@ -65,10 +68,97 @@
 pub mod rules;
 pub mod rules_condition;
 
+use compact_str::{CompactString, format_compact};
+
+use crate::core::disassembler::InstructionInfo;
 pub use rules::{Rule, RuleInner, RuleMeta};
 pub use rules_condition::RuleCondition;
 
 use serde::{Deserialize, Serialize};
+
+/// Zero-overhead macro to iterate over candidate items when constrained, or all items when unconstrained.
+///
+/// Hoists the candidate slice check ([`Candidates::as_slice`]) once outside hot iteration loops,
+/// generating two distinct monomorphic loops to eliminate dynamic dispatch, enum pattern-matching,
+/// and closure capture overhead:
+///
+/// 1. **Constrained slice**: Iterates over indices in the pre-filtered candidate slice (`&[u32]`) and
+///    indexes into `$items`.
+/// 2. **Unconstrained**: Directly iterates over all elements in `&$items`.
+///
+/// # Syntax Forms
+///
+/// - `for_each_candidate!(candidates, items, item, { ... })`:
+///   Unlabeled loop binding each element reference to `$item`.
+/// - `for_each_candidate!(candidates, items, 'label, item, { ... })`:
+///   Labeled loop permitting `break 'label` or `continue 'label` across nested loops.
+///
+/// # Parameters
+///
+/// - `$candidates`: An expression implementing `.as_slice() -> Option<&[u32]>`.
+/// - `$items`: A slice-like collection indexing target elements (e.g. functions, basic blocks, instructions).
+/// - `$label` *(optional)*: A loop lifetime label enabling early breaks from inner nested blocks.
+/// - `$item`: Variable identifier to bind each item reference to (`&$items[...]` or `&$item`).
+/// - `$body`: Block of expressions executed for each item.
+///
+/// # Examples
+///
+/// ```rust
+/// use rbat::for_each_candidate;
+///
+/// struct MockCandidates<'a>(Option<&'a [u32]>);
+/// impl<'a> MockCandidates<'a> {
+///     fn as_slice(&self) -> Option<&[u32]> { self.0 }
+/// }
+///
+/// let items = vec!["sub_401000", "sub_401120", "sub_401250", "main"];
+///
+/// // Unlabeled usage with candidate indices:
+/// let constrained = MockCandidates(Some(&[1, 3]));
+/// let mut matches = Vec::new();
+/// for_each_candidate!(constrained, items, item, {
+///     matches.push(*item);
+/// });
+/// assert_eq!(matches, vec!["sub_401120", "main"]);
+///
+/// // Labeled usage with early exit:
+/// let unconstrained = MockCandidates(None);
+/// let mut examined = 0;
+/// for_each_candidate!(unconstrained, items, 'eval, item, {
+///     examined += 1;
+///     if *item == "sub_401250" {
+///         break 'eval;
+///     }
+/// });
+/// assert_eq!(examined, 3);
+/// ```
+#[macro_export]
+macro_rules! for_each_candidate {
+    ($candidates:expr, $items:expr, $item:ident, $body:block) => {
+        if let Some(slice) = $candidates.as_slice() {
+            for &idx in slice {
+                let $item = &$items[idx as usize];
+                $body
+            }
+        } else {
+            for $item in &$items {
+                $body
+            }
+        }
+    };
+    ($candidates:expr, $items:expr, $label:lifetime, $item:ident, $body:block) => {
+        if let Some(slice) = $candidates.as_slice() {
+            $label: for &idx in slice {
+                let $item = &$items[idx as usize];
+                $body
+            }
+        } else {
+            $label: for $item in &$items {
+                $body
+            }
+        }
+    };
+}
 
 /// Inverted index query results
 #[derive(Debug)]
@@ -78,7 +168,7 @@ pub(crate) enum Candidates<'a> {
     /// Allocated vector used when merging unions of candidate sets (Or conditions).
     Vec(Vec<u32>),
     /// Indicates that the condition does not restrict candidates (all elements must be considered).
-    None,
+    Unconstrained,
 }
 
 impl<'a> Candidates<'a> {
@@ -87,7 +177,7 @@ impl<'a> Candidates<'a> {
         match self {
             Self::Slice(s) => s.is_empty(),
             Self::Vec(v) => v.is_empty(),
-            Self::None => false,
+            Self::Unconstrained => false,
         }
     }
 
@@ -96,7 +186,320 @@ impl<'a> Candidates<'a> {
         match self {
             Self::Slice(s) => Some(s),
             Self::Vec(v) => Some(v.as_slice()),
-            Self::None => None,
+            Self::Unconstrained => None,
+        }
+    }
+}
+
+/// Virtual memory address and disassembly triage context for a matched rule condition.
+///
+/// Captures the concrete location and disassembly evidence where a rule or condition
+/// was satisfied during binary analysis. This includes the virtual memory address,
+/// human-readable hexadecimal representation, structural scope ([`RuleScope`]), assembly
+/// instruction mnemonics, operands, resolved API imports, and containing function symbols.
+///
+/// # Examples
+///
+/// ```rust
+/// use rbat::core::eval::{MatchContext, RuleScope};
+///
+/// let ctx = MatchContext::file(0x00401000);
+/// assert_eq!(ctx.address, 0x00401000);
+/// assert_eq!(ctx.address_hex.as_str(), "0x00401000");
+/// assert_eq!(ctx.scope, RuleScope::File);
+/// assert!(ctx.has_address());
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MatchContext {
+    /// Virtual memory address where the match occurred.
+    pub address: u64,
+    /// Canonical hexadecimal address representation (e.g. "0x00401050").
+    pub address_hex: CompactString,
+    /// Granular scope tier at which the match was confirmed.
+    pub scope: RuleScope,
+    /// Assembly mnemonic (e.g. "call", "mov", "xor") if matched at instruction granularity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mnemonic: Option<CompactString>,
+    /// Assembly operands formatted in Intel syntax (e.g. "eax, fs:[0x30]") if applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_str: Option<CompactString>,
+    /// Resolved import API name (e.g. "VirtualAllocEx") if resolved via IAT.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_resolution: Option<CompactString>,
+    /// Surrounding function name or entry symbol if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub function_name: Option<CompactString>,
+}
+
+impl MatchContext {
+    /// Formats a virtual address with leading zeroes (8-char for 32-bit, 16-char for 64-bit).
+    ///
+    /// # Parameters
+    ///
+    /// - `addr`: Virtual memory address as `u64`.
+    ///
+    /// # Returns
+    ///
+    /// Formatted hexadecimal [`CompactString`] representation (e.g. `"0x00401050"` or `"0x0000000140001000"`).
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use rbat::core::eval::MatchContext;
+    ///
+    /// assert_eq!(MatchContext::format_va(0x401050).as_str(), "0x00401050");
+    /// assert_eq!(MatchContext::format_va(0x140001000).as_str(), "0x0000000140001000");
+    /// ```
+    #[inline]
+    pub fn format_va(addr: u64) -> CompactString {
+        if addr > 0xFFFF_FFFF {
+            format_compact!("0x{:016x}", addr)
+        } else {
+            format_compact!("0x{:08x}", addr)
+        }
+    }
+
+    /// Constructs an instruction-level match context with normalized hex address formatting.
+    ///
+    /// # Parameters
+    ///
+    /// - `insn`: Reference to disassembled instruction info containing address, mnemonic, operands, and optional API resolution.
+    ///
+    /// # Returns
+    ///
+    /// A [`MatchContext`] populated with instruction-level details and [`RuleScope::Instruction`].
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use rbat::core::{
+    ///     cfg::InstructionClass,
+    ///     disassembler::InstructionInfo,
+    ///     eval::{MatchContext, RuleScope},
+    /// };
+    ///
+    /// let insn = InstructionInfo::new(
+    ///     0x401000,
+    ///     "nop",
+    ///     "",
+    ///     InstructionClass::Normal,
+    ///     None,
+    /// );
+    ///
+    /// let ctx = MatchContext::instruction(&insn);
+    /// assert_eq!(ctx.scope, RuleScope::Instruction);
+    /// assert_eq!(ctx.mnemonic.as_deref(), Some("nop"));
+    /// assert_eq!(ctx.address, 0x401000);
+    /// ```
+    #[inline]
+    pub fn instruction(insn: &InstructionInfo) -> Self {
+        Self {
+            address: insn.address,
+            address_hex: Self::format_va(insn.address),
+            scope: RuleScope::Instruction,
+            mnemonic: Some(insn.mnemonic.clone()),
+            op_str: Some(insn.op_str.clone()),
+            api_resolution: insn.api_resolution.as_deref().map(CompactString::new),
+            function_name: None,
+        }
+    }
+
+    /// Constructs a basic-block-level match context.
+    ///
+    /// # Parameters
+    ///
+    /// - `start_address`: Virtual memory start address of the basic block.
+    ///
+    /// # Returns
+    ///
+    /// A [`MatchContext`] populated with block start address and [`RuleScope::BasicBlock`].
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use rbat::core::eval::{MatchContext, RuleScope};
+    ///
+    /// let ctx = MatchContext::basic_block(0x401000);
+    /// assert_eq!(ctx.scope, RuleScope::BasicBlock);
+    /// assert_eq!(ctx.address, 0x401000);
+    /// assert_eq!(ctx.address_hex.as_str(), "0x00401000");
+    /// ```
+    #[inline]
+    pub fn basic_block(start_address: u64) -> Self {
+        Self {
+            address: start_address,
+            address_hex: Self::format_va(start_address),
+            scope: RuleScope::BasicBlock,
+            mnemonic: None,
+            op_str: None,
+            api_resolution: None,
+            function_name: None,
+        }
+    }
+
+    /// Constructs a function-level match context.
+    ///
+    /// # Parameters
+    ///
+    /// - `entry_address`: Entry point virtual address of the function.
+    /// - `function_name`: Optional symbol or synthetic name of the function.
+    ///
+    /// # Returns
+    ///
+    /// A [`MatchContext`] populated with function entry address and [`RuleScope::Function`].
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use rbat::core::eval::{MatchContext, RuleScope};
+    /// use compact_str::CompactString;
+    ///
+    /// let ctx = MatchContext::function(0x401000, Some(CompactString::new("DllMain")));
+    /// assert_eq!(ctx.scope, RuleScope::Function);
+    /// assert_eq!(ctx.address, 0x401000);
+    /// assert_eq!(ctx.function_name.as_deref(), Some("DllMain"));
+    /// ```
+    #[inline]
+    pub fn function(entry_address: u64, function_name: Option<CompactString>) -> Self {
+        Self {
+            address: entry_address,
+            address_hex: Self::format_va(entry_address),
+            scope: RuleScope::Function,
+            mnemonic: None,
+            op_str: None,
+            api_resolution: None,
+            function_name,
+        }
+    }
+
+    /// Constructs a file-level match context.
+    ///
+    /// # Parameters
+    ///
+    /// - `address`: Virtual memory or file offset address where the match occurred (or `0` if global).
+    ///
+    /// # Returns
+    ///
+    /// A [`MatchContext`] populated with the address and [`RuleScope::File`].
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use rbat::core::eval::{MatchContext, RuleScope};
+    ///
+    /// let ctx = MatchContext::file(0x400000);
+    /// assert_eq!(ctx.scope, RuleScope::File);
+    /// assert_eq!(ctx.address, 0x400000);
+    /// assert_eq!(ctx.address_hex.as_str(), "0x00400000");
+    /// ```
+    #[inline]
+    pub fn file(address: u64) -> Self {
+        Self {
+            address,
+            address_hex: Self::format_va(address),
+            scope: RuleScope::File,
+            mnemonic: None,
+            op_str: None,
+            api_resolution: None,
+            function_name: None,
+        }
+    }
+
+    /// Returns true if this match context represents a non-zero virtual memory address.
+    ///
+    /// # Returns
+    ///
+    /// `true` if `self.address != 0`; otherwise `false`.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use rbat::core::eval::MatchContext;
+    ///
+    /// assert!(MatchContext::file(0x401000).has_address());
+    /// assert!(!MatchContext::file(0).has_address());
+    /// ```
+    #[inline]
+    pub fn has_address(&self) -> bool {
+        self.address != 0
+    }
+}
+
+/// Security rule match pairing rule metadata with discovered virtual addresses and triage details.
+///
+/// Encapsulates the results of a successful rule evaluation. Implements [`std::ops::Deref`]
+/// targeting [`RuleMeta`], allowing direct, ergonomic access to all metadata fields
+/// (e.g. `rule_match.name`, `rule_match.namespace`, `rule_match.mitre_attack`).
+///
+/// # Examples
+///
+/// ```rust
+/// use rbat::core::eval::{MatchContext, RuleMatch, RuleMeta};
+///
+/// let meta = RuleMeta {
+///     name: "create process suspended".to_string(),
+///     ..Default::default()
+/// };
+/// let mut rule_match = RuleMatch::from_meta(&meta);
+/// rule_match.match_context.push(MatchContext::file(0x401000));
+///
+/// assert_eq!(rule_match.name, "create process suspended");
+/// assert_eq!(rule_match.match_context.len(), 1);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleMatch<'rule> {
+    /// Reference to the matched rule metadata.
+    pub meta: &'rule RuleMeta,
+    /// Discovered virtual addresses and triage details where conditions matched.
+    pub match_context: Vec<MatchContext>,
+}
+
+impl<'rule> std::ops::Deref for RuleMatch<'rule> {
+    type Target = RuleMeta;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.meta
+    }
+}
+
+impl<'rule> From<&'rule RuleMeta> for RuleMatch<'rule> {
+    fn from(meta: &'rule RuleMeta) -> Self {
+        Self {
+            meta,
+            match_context: Vec::new(),
+        }
+    }
+}
+
+impl<'rule> RuleMatch<'rule> {
+    /// Creates a new rule match with empty match context from a metadata reference.
+    ///
+    /// # Parameters
+    ///
+    /// - `meta`: Borrowed reference to [`RuleMeta`].
+    ///
+    /// # Returns
+    ///
+    /// A new [`RuleMatch`] instance referencing `meta` with an empty `match_context` vector.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use rbat::core::eval::{RuleMatch, RuleMeta};
+    ///
+    /// let meta = RuleMeta {
+    ///     name: "test rule".to_string(),
+    ///     ..Default::default()
+    /// };
+    /// let rule_match = RuleMatch::from_meta(&meta);
+    /// assert_eq!(rule_match.name, "test rule");
+    /// assert!(rule_match.match_context.is_empty());
+    /// ```
+    pub fn from_meta(meta: &'rule RuleMeta) -> Self {
+        Self {
+            meta,
+            match_context: Vec::new(),
         }
     }
 }
@@ -223,7 +626,9 @@ impl Serialize for CapaCharacteristic {
 /// let default_scope = RuleScope::default();
 /// assert_eq!(default_scope, RuleScope::File);
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize, Hash,
+)]
 pub enum RuleScope {
     /// File scope: evaluated over whole-binary structures and aggregate symbols (default).
     #[default]
@@ -549,7 +954,7 @@ rule:
         let features = make_test_feature_set(file_scope, Vec::new(), Vec::new(), Arc::from([]));
 
         let empty_matched = AHashSet::new();
-        assert!(!rule.matches(&features, &needle, &empty_matched));
+        assert!(!rule.is_match(&features, &needle, &empty_matched));
     }
 
     #[test]
@@ -582,7 +987,7 @@ rule:
         file_scope.has_packer_sig = true;
         let features = make_test_feature_set(file_scope, Vec::new(), blocks, Arc::from([]));
         let empty_matched = AHashSet::new();
-        assert!(rule_peb.matches(&features, &needle_peb, &empty_matched));
+        assert!(rule_peb.is_match(&features, &needle_peb, &empty_matched));
 
         // Test CodeCave and Packed characteristics
         let yaml_heuristics = br#"
@@ -598,7 +1003,7 @@ rule:
 "#;
         let rule_heur = Rule::from_slice(yaml_heuristics).unwrap();
         let needle_heur = NeedleIndex::new(std::slice::from_ref(&rule_heur));
-        assert!(rule_heur.matches(&features, &needle_heur, &empty_matched));
+        assert!(rule_heur.is_match(&features, &needle_heur, &empty_matched));
 
         // Test counting basic blocks in file scope and function scope
         let yaml_count_bb = br#"
@@ -626,7 +1031,7 @@ rule:
         let features_multi_bb =
             make_test_feature_set(file_scope_multi, vec![func], blocks2, Arc::from([]));
 
-        assert!(rule_count_bb.matches(&features_multi_bb, &needle_count_bb, &empty_matched));
+        assert!(rule_count_bb.is_match(&features_multi_bb, &needle_count_bb, &empty_matched));
 
         // Test count(basic block) in function scope
         let yaml_count_fn_bb = br#"
@@ -640,7 +1045,7 @@ rule:
 "#;
         let rule_count_fn_bb = Rule::from_slice(yaml_count_fn_bb).unwrap();
         let needle_count_fn_bb = NeedleIndex::new(std::slice::from_ref(&rule_count_fn_bb));
-        assert!(rule_count_fn_bb.matches(&features_multi_bb, &needle_count_fn_bb, &empty_matched));
+        assert!(rule_count_fn_bb.is_match(&features_multi_bb, &needle_count_fn_bb, &empty_matched));
     }
 
     #[test]

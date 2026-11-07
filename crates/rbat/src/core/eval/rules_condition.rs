@@ -18,14 +18,18 @@
 //! - Basic block scope: matches localized instruction patterns, tight loops, and register operations
 //! - Instruction scope: matches individual machine instructions
 
-use super::{CapaCharacteristic, RuleScope, StringOrVec, rules::Rule};
-use crate::core::{
-    disassembler::InstructionInfo,
-    features::{BlockScopeFeatures, FeatureSet, FunctionScopeFeatures},
-    needle::NeedleIndex,
+use super::{CapaCharacteristic, MatchContext, RuleScope, StringOrVec, rules::Rule};
+use crate::{
+    core::{
+        disassembler::InstructionInfo,
+        features::{BlockScopeFeatures, FeatureSet, FunctionScopeFeatures},
+        needle::NeedleIndex,
+    },
+    for_each_candidate,
 };
 use ahash::{AHashMap, AHashSet};
 use aho_corasick::PatternID;
+use compact_str::CompactString;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering;
 
@@ -391,23 +395,27 @@ impl RuleCondition {
         }
     }
 
-    /// Evaluates the condition against whole-binary file scope features.
+    /// Evaluates the condition against whole-binary file scope features, returning the match context if satisfied.
     #[inline]
     pub(crate) fn matches_file_scope(
         &self,
         features: &FeatureSet,
         needle: &NeedleIndex,
         matched_rules: &AHashSet<&str>,
-    ) -> bool {
-        match self {
+    ) -> Option<MatchContext> {
+        let is_match = match self {
             // Logic Operators
-            Self::And { and } => and
-                .iter()
-                .all(|c| c.matches_file_scope(features, needle, matched_rules)),
-            Self::Or { or } => or
-                .iter()
-                .any(|c| c.matches_file_scope(features, needle, matched_rules)),
-            Self::Not { not } => !not.matches_file_scope(features, needle, matched_rules),
+            Self::And { and } => and.iter().all(|c| {
+                c.matches_file_scope(features, needle, matched_rules)
+                    .is_some()
+            }),
+            Self::Or { or } => or.iter().any(|c| {
+                c.matches_file_scope(features, needle, matched_rules)
+                    .is_some()
+            }),
+            Self::Not { not } => not
+                .matches_file_scope(features, needle, matched_rules)
+                .is_none(),
             // capa Supported Feature Assertions
             Self::Api { api } => {
                 if let Some(id) = needle.lookup.get(api) {
@@ -463,7 +471,7 @@ impl RuleCondition {
                     .iter()
                     .all(|cond| cond.is_present(needle, features, matched_rules))
                 {
-                    return false;
+                    return None;
                 }
                 let cand = Rule::candidates_for(
                     conditions,
@@ -473,29 +481,24 @@ impl RuleCondition {
                     RuleScope::BasicBlock,
                 );
                 if cand.is_empty() {
-                    return false;
+                    return None;
                 }
-                if let Some(candidates) = cand.as_slice() {
-                    candidates.iter().any(|&idx| {
-                        let block = &features.basic_block_scope[idx as usize];
-                        conditions.iter().all(|cond| {
-                            cond.matches_basic_block_scope(block, features, needle, matched_rules)
-                        })
-                    })
-                } else {
-                    features.basic_block_scope.iter().any(|block| {
-                        conditions.iter().all(|cond| {
-                            cond.matches_basic_block_scope(block, features, needle, matched_rules)
-                        })
-                    })
-                }
+                for_each_candidate!(cand, features.basic_block_scope, block, {
+                    if conditions.iter().all(|cond| {
+                        cond.matches_basic_block_scope(block, features, needle, matched_rules)
+                            .is_some()
+                    }) {
+                        return Some(MatchContext::basic_block(block.start_address));
+                    }
+                });
+                return None;
             }
             Self::CallScope { conditions } | Self::InstructionScope { conditions } => {
                 if !conditions
                     .iter()
                     .all(|cond| cond.is_present(needle, features, matched_rules))
                 {
-                    return false;
+                    return None;
                 }
                 let cand = Rule::candidates_for(
                     conditions,
@@ -505,36 +508,19 @@ impl RuleCondition {
                     RuleScope::Instruction,
                 );
                 if cand.is_empty() {
-                    return false;
+                    return None;
                 }
-                if let Some(candidates) = cand.as_slice() {
-                    candidates.iter().any(|&idx| {
-                        let block = &features.basic_block_scope[idx as usize];
-                        block.instructions.iter().any(|insn| {
-                            conditions.iter().all(|cond| {
-                                cond.matches_instruction_scope(
-                                    insn,
-                                    features,
-                                    needle,
-                                    matched_rules,
-                                )
-                            })
-                        })
-                    })
-                } else {
-                    features.basic_block_scope.iter().any(|block| {
-                        block.instructions.iter().any(|insn| {
-                            conditions.iter().all(|cond| {
-                                cond.matches_instruction_scope(
-                                    insn,
-                                    features,
-                                    needle,
-                                    matched_rules,
-                                )
-                            })
-                        })
-                    })
-                }
+                for_each_candidate!(cand, features.basic_block_scope, block, {
+                    for insn in block.instructions {
+                        if conditions.iter().all(|cond| {
+                            cond.matches_instruction_scope(insn, features, needle, matched_rules)
+                                .is_some()
+                        }) {
+                            return Some(MatchContext::instruction(insn));
+                        }
+                    }
+                });
+                return None;
             }
             // Minimally match OS and Arch if present
             Self::Os { os } => features.file_scope.os.contains(os),
@@ -623,15 +609,14 @@ impl RuleCondition {
                 Self::String { string } => {
                     if Self::parse_capa_regex(string).is_some() {
                         if !needle.is_regex_present(string) {
-                            return 0 == *count;
-                        }
-                        if let Some((re, _)) = needle.regex_lookup.get(string) {
+                            0 == *count
+                        } else if let Some((re, _)) = needle.regex_lookup.get(string) {
                             let mut accumulated = 0;
                             for s in &features.file_scope.strings {
                                 if re.is_match(s.as_bytes()) {
                                     accumulated += 1;
                                     if accumulated >= *count {
-                                        return true;
+                                        break;
                                     }
                                 }
                             }
@@ -646,12 +631,11 @@ impl RuleCondition {
                         } else {
                             0 == *count
                         }
+                    } else if let Some(id) = needle.lookup.get(string)
+                        && !needle.present[id.as_usize()].load(Ordering::Relaxed)
+                    {
+                        0 == *count
                     } else {
-                        if let Some(id) = needle.lookup.get(string)
-                            && !needle.present[id.as_usize()].load(Ordering::Relaxed)
-                        {
-                            return 0 == *count;
-                        }
                         let mut accumulated = 0;
                         for s in &features.file_scope.strings {
                             if s.contains(string) {
@@ -733,40 +717,21 @@ impl RuleCondition {
                         RuleScope::BasicBlock,
                     );
                     if cand.is_empty() {
-                        return 0 == *count;
-                    }
-                    if let Some(candidates) = cand.as_slice() {
-                        candidates
-                            .iter()
-                            .filter(|&&idx| {
-                                let block = &features.basic_block_scope[idx as usize];
-                                conditions.iter().all(|c| {
-                                    c.matches_basic_block_scope(
-                                        block,
-                                        features,
-                                        needle,
-                                        matched_rules,
-                                    )
-                                })
-                            })
-                            .count()
-                            >= *count
+                        0 == *count
                     } else {
-                        features
-                            .basic_block_scope
-                            .iter()
-                            .filter(|block| {
-                                conditions.iter().all(|c| {
-                                    c.matches_basic_block_scope(
-                                        block,
-                                        features,
-                                        needle,
-                                        matched_rules,
-                                    )
-                                })
-                            })
-                            .count()
-                            >= *count
+                        let mut accumulated = 0;
+                        for_each_candidate!(cand, features.basic_block_scope, block, {
+                            if conditions.iter().all(|c| {
+                                c.matches_basic_block_scope(block, features, needle, matched_rules)
+                                    .is_some()
+                            }) {
+                                accumulated += 1;
+                                if accumulated >= *count {
+                                    break;
+                                }
+                            }
+                        });
+                        accumulated >= *count
                     }
                 }
                 Self::CallScope { conditions } | Self::InstructionScope { conditions } => {
@@ -778,30 +743,10 @@ impl RuleCondition {
                         RuleScope::Instruction,
                     );
                     if cand.is_empty() {
-                        return 0 == *count;
-                    }
-                    let mut accumulated = 0;
-                    if let Some(candidates) = cand.as_slice() {
-                        'outer_file_insn_cand: for &idx in candidates {
-                            let b = &features.basic_block_scope[idx as usize];
-                            for insn in b.instructions {
-                                if conditions.iter().all(|c| {
-                                    c.matches_instruction_scope(
-                                        insn,
-                                        features,
-                                        needle,
-                                        matched_rules,
-                                    )
-                                }) {
-                                    accumulated += 1;
-                                    if accumulated >= *count {
-                                        break 'outer_file_insn_cand;
-                                    }
-                                }
-                            }
-                        }
+                        0 == *count
                     } else {
-                        'outer_file_insn: for b in &features.basic_block_scope {
+                        let mut accumulated = 0;
+                        for_each_candidate!(cand, features.basic_block_scope, 'outer_file_insn, b, {
                             for insn in b.instructions {
                                 if conditions.iter().all(|c| {
                                     c.matches_instruction_scope(
@@ -810,6 +755,7 @@ impl RuleCondition {
                                         needle,
                                         matched_rules,
                                     )
+                                    .is_some()
                                 }) {
                                     accumulated += 1;
                                     if accumulated >= *count {
@@ -817,9 +763,9 @@ impl RuleCondition {
                                     }
                                 }
                             }
-                        }
+                        });
+                        accumulated >= *count
                     }
-                    accumulated >= *count
                 }
                 Self::Characteristic { characteristic } => match characteristic {
                     CapaCharacteristic::Nzxor => features.file_scope.nzxor_count >= *count,
@@ -849,10 +795,16 @@ impl RuleCondition {
             },
             // Explicit unhandled / unsupported variant.
             Self::Other(_) => false,
+        };
+
+        if is_match {
+            Some(MatchContext::file(0))
+        } else {
+            None
         }
     }
 
-    /// Evaluates the condition against a single function and its constituent basic blocks.
+    /// Evaluates the condition against a single function and its constituent basic blocks, returning the match context if satisfied.
     #[inline]
     pub(crate) fn matches_function_scope(
         &self,
@@ -860,15 +812,19 @@ impl RuleCondition {
         features: &FeatureSet,
         needle: &NeedleIndex,
         matched_rules: &AHashSet<&str>,
-    ) -> bool {
-        match self {
-            Self::And { and } => and
-                .iter()
-                .all(|c| c.matches_function_scope(func, features, needle, matched_rules)),
-            Self::Or { or } => or
-                .iter()
-                .any(|c| c.matches_function_scope(func, features, needle, matched_rules)),
-            Self::Not { not } => !not.matches_function_scope(func, features, needle, matched_rules),
+    ) -> Option<MatchContext> {
+        let is_match = match self {
+            Self::And { and } => and.iter().all(|c| {
+                c.matches_function_scope(func, features, needle, matched_rules)
+                    .is_some()
+            }),
+            Self::Or { or } => or.iter().any(|c| {
+                c.matches_function_scope(func, features, needle, matched_rules)
+                    .is_some()
+            }),
+            Self::Not { not } => not
+                .matches_function_scope(func, features, needle, matched_rules)
+                .is_none(),
             Self::Api { api } | Self::Import { import: api } | Self::Export { export: api } => {
                 if let Some(id) = needle.lookup.get(api) {
                     func.apis.contains(id) || func.patterns.contains(id)
@@ -911,55 +867,52 @@ impl RuleCondition {
                     .iter()
                     .all(|cond| cond.is_present(needle, features, matched_rules))
                 {
-                    return false;
+                    return None;
                 }
                 let mut req = Vec::new();
                 for c in conditions {
                     c.collect_required_patterns(needle, &mut req);
                 }
                 if !req.is_empty() && !req.iter().all(|p| func.patterns.contains(p)) {
-                    return false;
+                    return None;
                 }
-                func.block_indices.iter().any(|&i| {
-                    conditions.iter().all(|cond| {
-                        cond.matches_basic_block_scope(
-                            &features.basic_block_scope[i],
-                            features,
-                            needle,
-                            matched_rules,
-                        )
-                    })
-                })
+                for &i in &func.block_indices {
+                    let block = &features.basic_block_scope[i];
+                    if conditions.iter().all(|cond| {
+                        cond.matches_basic_block_scope(block, features, needle, matched_rules)
+                            .is_some()
+                    }) {
+                        return Some(MatchContext::basic_block(block.start_address));
+                    }
+                }
+                return None;
             }
             Self::CallScope { conditions } | Self::InstructionScope { conditions } => {
                 if !conditions
                     .iter()
                     .all(|cond| cond.is_present(needle, features, matched_rules))
                 {
-                    return false;
+                    return None;
                 }
                 let mut req = Vec::new();
                 for c in conditions {
                     c.collect_required_patterns(needle, &mut req);
                 }
                 if !req.is_empty() && !req.iter().all(|p| func.patterns.contains(p)) {
-                    return false;
+                    return None;
                 }
-                func.block_indices.iter().any(|&i| {
-                    features.basic_block_scope[i]
-                        .instructions
-                        .iter()
-                        .any(|insn| {
-                            conditions.iter().all(|cond| {
-                                cond.matches_instruction_scope(
-                                    insn,
-                                    features,
-                                    needle,
-                                    matched_rules,
-                                )
-                            })
-                        })
-                })
+                for &i in &func.block_indices {
+                    let block = &features.basic_block_scope[i];
+                    for insn in block.instructions {
+                        if conditions.iter().all(|cond| {
+                            cond.matches_instruction_scope(insn, features, needle, matched_rules)
+                                .is_some()
+                        }) {
+                            return Some(MatchContext::instruction(insn));
+                        }
+                    }
+                }
+                return None;
             }
             Self::Os { os } => features.file_scope.os.contains(os),
             Self::Arch { arch } => features.file_scope.arch.contains(arch),
@@ -1096,6 +1049,7 @@ impl RuleCondition {
                                     needle,
                                     matched_rules,
                                 )
+                                .is_some()
                             })
                         })
                         .count()
@@ -1107,6 +1061,7 @@ impl RuleCondition {
                         for insn in features.basic_block_scope[i].instructions {
                             if conditions.iter().all(|c| {
                                 c.matches_instruction_scope(insn, features, needle, matched_rules)
+                                    .is_some()
                             }) {
                                 accumulated += 1;
                                 if accumulated >= *count {
@@ -1141,10 +1096,19 @@ impl RuleCondition {
             },
             // Explicit unhandled / unsupported variant.
             Self::Other(_) => false,
+        };
+
+        if is_match {
+            Some(MatchContext::function(
+                func.start_address,
+                func.name.as_deref().map(CompactString::new),
+            ))
+        } else {
+            None
         }
     }
 
-    /// Evaluates the condition against a single basic block.
+    /// Evaluates the condition against a single basic block, returning the match context if satisfied.
     #[inline]
     pub(crate) fn matches_basic_block_scope(
         &self,
@@ -1152,17 +1116,19 @@ impl RuleCondition {
         features: &FeatureSet,
         needle: &NeedleIndex,
         matched_rules: &AHashSet<&str>,
-    ) -> bool {
-        match self {
-            Self::And { and } => and
-                .iter()
-                .all(|c| c.matches_basic_block_scope(block, features, needle, matched_rules)),
-            Self::Or { or } => or
-                .iter()
-                .any(|c| c.matches_basic_block_scope(block, features, needle, matched_rules)),
-            Self::Not { not } => {
-                !not.matches_basic_block_scope(block, features, needle, matched_rules)
-            }
+    ) -> Option<MatchContext> {
+        let is_match = match self {
+            Self::And { and } => and.iter().all(|c| {
+                c.matches_basic_block_scope(block, features, needle, matched_rules)
+                    .is_some()
+            }),
+            Self::Or { or } => or.iter().any(|c| {
+                c.matches_basic_block_scope(block, features, needle, matched_rules)
+                    .is_some()
+            }),
+            Self::Not { not } => not
+                .matches_basic_block_scope(block, features, needle, matched_rules)
+                .is_none(),
             Self::Api { api } | Self::Import { import: api } | Self::Export { export: api } => {
                 if let Some(id) = needle.lookup.get(api) {
                     block.has_pattern(id)
@@ -1196,15 +1162,21 @@ impl RuleCondition {
                 .get(section.as_str())
                 .map(|&e| e >= *min)
                 .unwrap_or(false),
-            Self::BasicBlockScope { conditions } => conditions
-                .iter()
-                .all(|cond| cond.matches_basic_block_scope(block, features, needle, matched_rules)),
+            Self::BasicBlockScope { conditions } => conditions.iter().all(|cond| {
+                cond.matches_basic_block_scope(block, features, needle, matched_rules)
+                    .is_some()
+            }),
             Self::CallScope { conditions } | Self::InstructionScope { conditions } => {
-                block.instructions.iter().any(|insn| {
-                    conditions.iter().all(|cond| {
+                return block.instructions.iter().find_map(|insn| {
+                    if conditions.iter().all(|cond| {
                         cond.matches_instruction_scope(insn, features, needle, matched_rules)
-                    })
-                })
+                            .is_some()
+                    }) {
+                        Some(MatchContext::instruction(insn))
+                    } else {
+                        None
+                    }
+                });
             }
             Self::Os { os } => features.file_scope.os.contains(os),
             Self::Arch { arch } => features.file_scope.arch.contains(arch),
@@ -1306,15 +1278,13 @@ impl RuleCondition {
                 _ => {
                     let mut actual = 0;
                     for insn in block.instructions {
-                        if condition.matches_instruction_scope(
-                            insn,
-                            features,
-                            needle,
-                            matched_rules,
-                        ) {
+                        if condition
+                            .matches_instruction_scope(insn, features, needle, matched_rules)
+                            .is_some()
+                        {
                             actual += 1;
                             if actual >= *count {
-                                return true;
+                                return Some(MatchContext::basic_block(block.start_address));
                             }
                         }
                     }
@@ -1324,10 +1294,16 @@ impl RuleCondition {
             Self::BasicBlocksCount { .. } | Self::CyclomaticComplexity { .. } | Self::Other(_) => {
                 false
             }
+        };
+
+        if is_match {
+            Some(MatchContext::basic_block(block.start_address))
+        } else {
+            None
         }
     }
 
-    /// Evaluates the condition against a single machine instruction.
+    /// Evaluates the condition against a single machine instruction, returning the match context if satisfied.
     #[inline]
     pub(crate) fn matches_instruction_scope(
         &self,
@@ -1335,17 +1311,19 @@ impl RuleCondition {
         features: &FeatureSet,
         needle: &NeedleIndex,
         matched_rules: &AHashSet<&str>,
-    ) -> bool {
-        match self {
-            Self::And { and } => and
-                .iter()
-                .all(|c| c.matches_instruction_scope(insn, features, needle, matched_rules)),
-            Self::Or { or } => or
-                .iter()
-                .any(|c| c.matches_instruction_scope(insn, features, needle, matched_rules)),
-            Self::Not { not } => {
-                !not.matches_instruction_scope(insn, features, needle, matched_rules)
-            }
+    ) -> Option<MatchContext> {
+        let is_match = match self {
+            Self::And { and } => and.iter().all(|c| {
+                c.matches_instruction_scope(insn, features, needle, matched_rules)
+                    .is_some()
+            }),
+            Self::Or { or } => or.iter().any(|c| {
+                c.matches_instruction_scope(insn, features, needle, matched_rules)
+                    .is_some()
+            }),
+            Self::Not { not } => not
+                .matches_instruction_scope(insn, features, needle, matched_rules)
+                .is_none(),
             Self::Api { api } | Self::Import { import: api } | Self::Export { export: api } => {
                 needle
                     .lookup
@@ -1373,9 +1351,12 @@ impl RuleCondition {
                 .get(section.as_str())
                 .map(|&e| e >= *min)
                 .unwrap_or(false),
-            Self::InstructionScope { conditions } | Self::CallScope { conditions } => conditions
-                .iter()
-                .all(|c| c.matches_instruction_scope(insn, features, needle, matched_rules)),
+            Self::InstructionScope { conditions } | Self::CallScope { conditions } => {
+                conditions.iter().all(|c| {
+                    c.matches_instruction_scope(insn, features, needle, matched_rules)
+                        .is_some()
+                })
+            }
             Self::Os { os } => features.file_scope.os.contains(os),
             Self::Arch { arch } => features.file_scope.arch.contains(arch),
             Self::Format { format } => features.file_scope.binary_format.contains(format),
@@ -1397,18 +1378,26 @@ impl RuleCondition {
                 .get(number)
                 .is_some_and(|id| insn.matched.contains(id)),
             Self::Count { condition, count } => {
-                let actual =
-                    if condition.matches_instruction_scope(insn, features, needle, matched_rules) {
-                        1
-                    } else {
-                        0
-                    };
+                let actual = if condition
+                    .matches_instruction_scope(insn, features, needle, matched_rules)
+                    .is_some()
+                {
+                    1
+                } else {
+                    0
+                };
                 actual >= *count
             }
             Self::BasicBlocksCount { .. }
             | Self::CyclomaticComplexity { .. }
             | Self::BasicBlockScope { .. }
             | Self::Other(_) => false,
+        };
+
+        if is_match {
+            Some(MatchContext::instruction(insn))
+        } else {
+            None
         }
     }
 
@@ -1625,8 +1614,16 @@ mod tests {
         let needle = NeedleIndex::new(&[]);
 
         let empty_set = ahash::AHashSet::new();
-        assert!(rule_pe.matches_file_scope(&features, &needle, &empty_set));
-        assert!(!rule_elf.matches_file_scope(&features, &needle, &empty_set));
+        assert!(
+            rule_pe
+                .matches_file_scope(&features, &needle, &empty_set)
+                .is_some()
+        );
+        assert!(
+            rule_elf
+                .matches_file_scope(&features, &needle, &empty_set)
+                .is_none()
+        );
     }
 
     #[test]
@@ -1790,7 +1787,7 @@ rule:
         let features = make_test_feature_set(file_scope, vec![fn1, fn2], blocks, Arc::from([]));
 
         let empty_matched = AHashSet::new();
-        assert!(!rule.matches(&features, &needle, &empty_matched));
+        assert!(!rule.is_match(&features, &needle, &empty_matched));
     }
 
     #[test]
@@ -1848,7 +1845,7 @@ rule:
         let features = make_test_feature_set(file_scope, vec![func], blocks, Arc::from([]));
 
         let empty_matched = AHashSet::new();
-        assert!(rule.matches(&features, &needle, &empty_matched));
+        assert!(rule.is_match(&features, &needle, &empty_matched));
     }
 
     #[test]
@@ -1900,7 +1897,7 @@ rule:
         );
 
         let empty_matched = AHashSet::new();
-        assert!(!rule.matches(&features_disjoint, &needle, &empty_matched));
+        assert!(!rule.is_match(&features_disjoint, &needle, &empty_matched));
 
         let blocks_match = vec![make_test_block(0x1000, 0x1005, &insns_b1, false)];
         let file_scope_match =
@@ -1908,7 +1905,7 @@ rule:
         let features_match =
             make_test_feature_set(file_scope_match, Vec::new(), blocks_match, Arc::from([]));
 
-        assert!(rule.matches(&features_match, &needle, &empty_matched));
+        assert!(rule.is_match(&features_match, &needle, &empty_matched));
     }
 
     #[test]
@@ -1950,7 +1947,7 @@ rule:
             make_test_feature_set(file_scope_match, Vec::new(), blocks_match, Arc::from([]));
 
         let empty_matched = AHashSet::new();
-        assert!(rule.matches(&features_match, &needle, &empty_matched));
+        assert!(rule.is_match(&features_match, &needle, &empty_matched));
 
         let insns_split = vec![
             make_test_insn(0x1000, "cmp", "eax, ebx", &[pid_cmp]),
@@ -1963,7 +1960,7 @@ rule:
         let features_split =
             make_test_feature_set(file_scope_split, Vec::new(), blocks_split, Arc::from([]));
 
-        assert!(!rule.matches(&features_split, &needle, &empty_matched));
+        assert!(!rule.is_match(&features_split, &needle, &empty_matched));
     }
 
     #[test]
@@ -1997,7 +1994,7 @@ rule:
         let features = make_test_feature_set(file_scope, vec![func], blocks, Arc::from([]));
 
         let empty_matched = AHashSet::new();
-        assert!(rule_loop.matches(&features, &needle_loop, &empty_matched));
+        assert!(rule_loop.is_match(&features, &needle_loop, &empty_matched));
 
         let yaml_tight = br#"
 rule:
@@ -2010,7 +2007,7 @@ rule:
 "#;
         let rule_tight = Rule::from_slice(yaml_tight).unwrap();
         let needle_tight = NeedleIndex::new(std::slice::from_ref(&rule_tight));
-        assert!(rule_tight.matches(&features, &needle_tight, &empty_matched));
+        assert!(rule_tight.is_match(&features, &needle_tight, &empty_matched));
 
         let yaml_rec = br#"
 rule:
@@ -2023,7 +2020,7 @@ rule:
 "#;
         let rule_rec = Rule::from_slice(yaml_rec).unwrap();
         let needle_rec = NeedleIndex::new(std::slice::from_ref(&rule_rec));
-        assert!(rule_rec.matches(&features, &needle_rec, &empty_matched));
+        assert!(rule_rec.is_match(&features, &needle_rec, &empty_matched));
 
         let yaml_insn_block = br#"
 rule:
@@ -2046,6 +2043,6 @@ rule:
         let features_insn_block =
             make_test_feature_set(file_scope_insn, Vec::new(), blocks_with_xor, Arc::from([]));
 
-        assert!(rule_insn_block.matches(&features_insn_block, &needle_insn_block, &empty_matched));
+        assert!(rule_insn_block.is_match(&features_insn_block, &needle_insn_block, &empty_matched));
     }
 }

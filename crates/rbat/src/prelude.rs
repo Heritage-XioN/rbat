@@ -6,13 +6,13 @@ pub use crate::core::{
     analyzer::Analyzer,
     cfg::{BasicBlock, ControlFlowGraph, Function},
     disassembler::{DisassemblerBackend, InstructionInfo},
-    eval::{CapaCharacteristic, Rule, RuleScope},
+    eval::{CapaCharacteristic, MatchContext, Rule, RuleMatch, RuleScope},
     features::{BlockScopeFeatures, FeatureSet, FileScopeFeatures, FunctionScopeFeatures},
     flirt::FlirtMatcher,
     needle::NeedleIndex,
     scoring::{
         classifier::{SeverityClass, SeverityClassifier},
-        risk::{FindingCounts, RiskAssessment},
+        risk::{Finding, FindingCounts, RiskAssessment},
     },
     traits::Disassembler,
     types::{
