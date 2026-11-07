@@ -179,7 +179,7 @@ fn build_risk_table(assessment: &RiskAssessment) -> Table {
     table
 }
 
-/// Builds the colorized findings table (`CLASS | CAPABILITY | ATT&CK | MBC | NAMESPACE`).
+/// Builds the colorized findings table (`CLASS | CAPABILITY | ADDRESS / VA | ATT&CK | MBC | NAMESPACE`).
 fn build_findings_table(assessment: &RiskAssessment) -> Table {
     let mut table = Table::new();
     table
@@ -190,6 +190,9 @@ fn build_findings_table(assessment: &RiskAssessment) -> Table {
                 .fg(COLOR_ACCENT)
                 .add_attribute(Attribute::Bold),
             Cell::new("CAPABILITY")
+                .fg(COLOR_ACCENT)
+                .add_attribute(Attribute::Bold),
+            Cell::new("ADDRESS / VA")
                 .fg(COLOR_ACCENT)
                 .add_attribute(Attribute::Bold),
             Cell::new("ATT&CK")
@@ -211,6 +214,7 @@ fn build_findings_table(assessment: &RiskAssessment) -> Table {
             Cell::new("✔ No security threats or anomalies detected.").fg(COLOR_SUCCESS_LIGHT),
             Cell::new("—"),
             Cell::new("—"),
+            Cell::new("—"),
             Cell::new("—").fg(COLOR_MUTED),
         ]);
     } else {
@@ -218,6 +222,26 @@ fn build_findings_table(assessment: &RiskAssessment) -> Table {
             let class_cell = Cell::new(finding.severity_class.label())
                 .fg(class_color(finding.severity_class))
                 .add_attribute(Attribute::Bold);
+            let address_cell =
+                if let Some(first) = finding.match_context.iter().find(|ctx| ctx.address != 0) {
+                    let valid_count = finding
+                        .match_context
+                        .iter()
+                        .filter(|ctx| ctx.address != 0)
+                        .count();
+                    let extra = valid_count.saturating_sub(1);
+                    let text = match (&first.mnemonic, extra > 0) {
+                        (Some(mnem), true) => {
+                            format!("{} ({}, +{})", first.address_hex, mnem, extra)
+                        }
+                        (Some(mnem), false) => format!("{} ({})", first.address_hex, mnem),
+                        (None, true) => format!("{} (+{})", first.address_hex, extra),
+                        (None, false) => first.address_hex.to_string(),
+                    };
+                    Cell::new(text).fg(COLOR_ACCENT)
+                } else {
+                    Cell::new("—").fg(COLOR_MUTED)
+                };
             let attack_ids = if finding.attack_ids.is_empty() {
                 "—".to_string()
             } else {
@@ -233,6 +257,7 @@ fn build_findings_table(assessment: &RiskAssessment) -> Table {
             table.add_row(vec![
                 class_cell,
                 Cell::new(&finding.indicator),
+                address_cell,
                 Cell::new(attack_ids),
                 Cell::new(mbc_ids),
                 Cell::new(namespace).fg(COLOR_MUTED),
@@ -390,6 +415,15 @@ mod tests {
                     mbc_ids: vec!["B0001.007".to_string()],
                     category: Some("discovery".to_string()),
                     namespace: Some("anti-analysis/anti-debugging".to_string()),
+                    match_context: vec![MatchContext {
+                        address: 0x00401050,
+                        address_hex: "0x00401050".into(),
+                        scope: RuleScope::Instruction,
+                        mnemonic: Some("rdtsc".into()),
+                        op_str: None,
+                        api_resolution: None,
+                        function_name: None,
+                    }],
                 },
                 Finding {
                     indicator: "create directory".to_string(),
@@ -399,6 +433,7 @@ mod tests {
                     mbc_ids: vec![],
                     category: None,
                     namespace: Some("host-interaction/file-system".to_string()),
+                    match_context: vec![],
                 },
             ],
             recommendations: vec!["Flagged for manual review.".to_string()],

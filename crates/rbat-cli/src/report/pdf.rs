@@ -42,6 +42,7 @@ struct TechnicalFinding {
 /// Contextual data for a specific security finding in the report.
 struct FindingContext {
     indicator: String,
+    address: String,
     class: String,
     class_label: String,
     mappings: String,
@@ -103,6 +104,9 @@ pub fn generate_pdf_report(
             mappings.extend(f.mbc_ids.iter().cloned());
             FindingContext {
                 indicator: f.indicator.clone(),
+                address: f
+                    .primary_addr_formatted()
+                    .unwrap_or_else(|| "—".to_string()),
                 class: class.to_string(),
                 class_label: f.severity_class.label().to_string(),
                 mappings: if mappings.is_empty() {
