@@ -16,7 +16,11 @@ pub use crate::core::{
     },
     traits::Disassembler,
     types::{
-        analysis::{AnalysisProgress, AnalysisResult, BinaryHashes, BinaryMetadata, SectionRange},
+        analysis::{
+            AnalysisProgress, AnalysisResult, AnalysisResultOwned, BinaryHashes, BinaryMetadata,
+            SectionRange,
+        },
         result::{RbatError, RbatResult},
     },
+    yarahandler::{YaraHandler, YaraMatches, YaraMatchesOwned},
 };

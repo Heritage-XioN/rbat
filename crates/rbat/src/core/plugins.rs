@@ -108,7 +108,7 @@ impl HeuristicPlugin for StringCheckPlugin {
         let results = string_check(ctx.buffer, ctx.section_ranges)?;
         for matches in results.values() {
             for m in matches {
-                for mat in ctx.needle.automaton.find_overlapping_iter(m.data.as_ref()) {
+                for mat in ctx.needle.automaton.find_overlapping_iter(m.data()) {
                     let pat_idx = mat.pattern().as_usize();
                     ctx.needle.present[pat_idx].store(true, std::sync::atomic::Ordering::Relaxed);
                 }
