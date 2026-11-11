@@ -58,7 +58,7 @@ use crate::core::{
     needle::NeedleIndex,
     parser::{BinaryArch, BinaryOS},
     types::result::{RbatError, RbatResult},
-    yarahandler::YaraMatches,
+    yarahandler::{YaraMatches, YaraMatchesOwned},
 };
 use ahash::AHashMap;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -183,6 +183,93 @@ pub struct AnalysisResult<'buf> {
     pub library_functions: FxHashMap<u64, String>,
     /// Total time taken for the full analysis pipeline in milliseconds.
     pub total_analysis_time_ms: u128,
+}
+
+/// Fully owned variant of [`AnalysisResult`] with no lifetime parameters.
+///
+/// All borrowed `&'buf str` map keys and [`YaraMatches<'buf>`] values are
+/// converted to owned `String` and [`YaraMatchesOwned`] equivalents, allowing
+/// the entire result to outlive the original binary buffer.
+///
+/// Created via [`AnalysisResult::into_owned()`].
+///
+/// # Examples
+///
+/// ```rust
+/// use rbat::core::types::analysis::AnalysisResultOwned;
+///
+/// let result = AnalysisResultOwned::default();
+/// assert_eq!(result.total_analysis_time_ms, 0);
+/// assert!(result.cfg.is_none());
+/// ```
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AnalysisResultOwned {
+    /// Extracted header and format metadata.
+    pub metadata: BinaryMetadata,
+    /// Cryptographic and fuzzy hashes computed over the raw buffer.
+    pub hashes: BinaryHashes,
+    /// Code cave findings (NOP sleds, null padding, trap padding).
+    pub code_cave: CodeCaves,
+    /// Dynamically imported APIs and symbols.
+    pub imports: Vec<usize>,
+    /// Exported symbols and functions.
+    pub exports: Vec<usize>,
+    /// Entropy score per binary section (owned `String` keys).
+    pub section_entropy: AHashMap<String, f64>,
+    /// String extraction YARA matches (owned keys and values).
+    pub string_values: AHashMap<String, Vec<YaraMatchesOwned>>,
+    /// Packer or crypter signature matches (owned keys and values).
+    pub packer_signatures: AHashMap<String, Vec<YaraMatchesOwned>>,
+    /// Reconstructed Control Flow Graph.
+    pub cfg: Option<ControlFlowGraph>,
+    /// Matched library functions mapped by start virtual address.
+    pub library_functions: FxHashMap<u64, String>,
+    /// Total time taken for the full analysis pipeline in milliseconds.
+    pub total_analysis_time_ms: u128,
+}
+
+impl<'buf> From<AnalysisResult<'buf>> for AnalysisResultOwned {
+    /// Creates a fully owned copy with all borrowed `&'buf str` keys and
+    /// [`YaraMatches`] values converted to owned `String` and [`YaraMatchesOwned`].
+    ///
+    /// This allows the analysis result to outlive the original binary buffer,
+    fn from(value: AnalysisResult<'buf>) -> Self {
+        AnalysisResultOwned {
+            metadata: value.metadata.clone(),
+            hashes: value.hashes.clone(),
+            code_cave: value.code_cave.clone(),
+            imports: value.imports.clone(),
+            exports: value.exports.clone(),
+            section_entropy: value
+                .section_entropy
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), *v))
+                .collect(),
+            string_values: value
+                .string_values
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        (*k).to_string(),
+                        v.iter().map(YaraMatchesOwned::from).collect(),
+                    )
+                })
+                .collect(),
+            packer_signatures: value
+                .packer_signatures
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        (*k).to_string(),
+                        v.iter().map(YaraMatchesOwned::from).collect(),
+                    )
+                })
+                .collect(),
+            cfg: value.cfg.clone(),
+            library_functions: value.library_functions.clone(),
+            total_analysis_time_ms: value.total_analysis_time_ms,
+        }
+    }
 }
 
 /// Format-independent metadata extracted from binary headers.
