@@ -41,9 +41,9 @@ pub fn cli_styles() -> clap::builder::styling::Styles {
     styles = cli_styles()
 )]
 pub struct Cli {
-    /// Subcommand to execute (`analyze` or `rules`).
+    /// Subcommand to execute (`analyze`, `rules`, or `completions`). If omitted, launches the TUI.
     #[command(subcommand)]
-    pub command: Commands,
+    pub command: Option<Commands>,
 }
 
 /// Subcommands supported by RBAT.
