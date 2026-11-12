@@ -185,6 +185,31 @@ pub struct AnalysisResult<'buf> {
     pub total_analysis_time_ms: u128,
 }
 
+impl<'buf> AnalysisResult<'buf> {
+    /// Converts this borrowed result into a fully owned [`AnalysisResultOwned`].
+    ///
+    /// Clones all values that can be cloned and allocates a new collection for others
+    ///
+    /// # Returns
+    ///
+    /// A new [`AnalysisResultOwned`] instance.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use rbat::core::types::analysis::AnalysisResult;
+    ///
+    /// let result = AnalysisResult::default();
+    ///
+    /// let owned = result.to_owned();
+    /// assert_eq!(owned.total_analysis_time_ms, 0);
+    /// assert!(owned.cfg.is_none());
+    /// ```
+    pub fn to_owned(self) -> AnalysisResultOwned {
+        AnalysisResultOwned::from(self)
+    }
+}
+
 /// Fully owned variant of [`AnalysisResult`] with no lifetime parameters.
 ///
 /// All borrowed `&'buf str` map keys and [`YaraMatches<'buf>`] values are
