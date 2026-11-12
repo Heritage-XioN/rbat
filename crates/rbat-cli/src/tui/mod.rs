@@ -12,23 +12,10 @@ pub mod theme;
 pub mod widgets;
 
 pub use app::TuiApp;
-
 use color_eyre::Result;
-use rbat::prelude::*;
 
 /// Launches the interactive TUI application starting at the Welcome screen.
 pub fn run_tui() -> Result<()> {
     ratatui::run(|terminal| TuiApp::new().run(terminal))?;
-    Ok(())
-}
-
-/// Launches the interactive TUI dashboard directly with precomputed analysis results.
-pub fn run_dashboard(
-    analysis_result: AnalysisResult<'static>,
-    assessment: RiskAssessment,
-) -> Result<()> {
-    ratatui::run(|terminal| {
-        TuiApp::with_analysis(analysis_result.to_owned(), assessment).run(terminal)
-    })?;
     Ok(())
 }
