@@ -3117,7 +3117,6 @@ dependencies = [
  "ahash 0.8.12",
  "aho-corasick",
  "capstone",
- "chrono",
  "compact_str",
  "cpp_demangle",
  "fast-flirt",

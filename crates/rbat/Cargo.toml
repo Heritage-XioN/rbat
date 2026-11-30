@@ -27,7 +27,6 @@ yaml_serde = { workspace = true }
 rmp-serde = { workspace = true }
 thiserror = { workspace = true }
 yara = { version = "0.32.0", features = ["vendored"] }
-chrono = { workspace = true }
 smallvec = { version = "1.13.0", features = ["serde"] }
 compact_str = { version = "0.9.0", features = ["serde"] }
 rayon = { workspace = true }

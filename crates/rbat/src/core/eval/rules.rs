@@ -224,11 +224,8 @@ impl Rule {
             RuleScope::File => {
                 let mut ctxs = Vec::with_capacity(self.rule.features.len());
                 for c in &self.rule.features {
-                    if let Some(ctx) = c.matches_file_scope(features, needle, matched_rules) {
-                        ctxs.push(ctx);
-                    } else {
-                        return None;
-                    }
+                    let ctx = c.matches_file_scope(features, needle, matched_rules)?;
+                    ctxs.push(ctx);
                 }
                 ctxs
             }
