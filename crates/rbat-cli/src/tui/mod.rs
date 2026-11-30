@@ -7,12 +7,14 @@
 
 pub mod app;
 pub mod config;
+pub mod keybindings;
 pub mod screens;
 pub mod theme;
 pub mod widgets;
 
 pub use app::TuiApp;
 use color_eyre::Result;
+pub use keybindings::Keybindings;
 
 /// Launches the interactive TUI application starting at the Welcome screen.
 pub fn run_tui() -> Result<()> {
