@@ -5,9 +5,12 @@
 
 use std::rc::Rc;
 
-use crate::tui::theme;
-use crate::tui::widgets::popup;
-use crossterm::event::KeyCode;
+use crate::tui::{
+    keybindings::{AppAction, KeyContext, Keybindings},
+    theme,
+    widgets::popup,
+};
+use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     buffer::Buffer,
     layout::{Alignment, Constraint, Layout, Rect},
@@ -68,29 +71,36 @@ impl OverviewTab {
         self.list_state.select(Some(i));
     }
 
-    pub fn handle_key(&mut self, code: KeyCode, total_findings: usize) -> bool {
-        if self.show_hash_popup {
-            if matches!(code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
-                self.show_hash_popup = false;
-                return true;
-            }
-            return false;
-        }
-
-        match code {
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.next(total_findings);
-                true
-            }
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.previous(total_findings);
-                true
-            }
-            KeyCode::Enter | KeyCode::Char('h') => {
-                self.show_hash_popup = true;
-                true
-            }
-            _ => false,
+    pub fn handle_key(&mut self, key: KeyEvent, total_findings: usize) -> bool {
+        match self.show_hash_popup {
+            true => match Keybindings::resolve(&key, KeyContext::Modal) {
+                AppAction::ClosePopup => {
+                    self.show_hash_popup = false;
+                    true
+                }
+                _ => false,
+            },
+            false => match Keybindings::resolve(&key, KeyContext::Normal) {
+                AppAction::NavigateDown => {
+                    self.next(total_findings);
+                    true
+                }
+                AppAction::NavigateUp => {
+                    self.previous(total_findings);
+                    true
+                }
+                AppAction::Confirm => {
+                    self.show_hash_popup = true;
+                    true
+                }
+                _ => match key.code {
+                    KeyCode::Char('h' | 'H') => {
+                        self.show_hash_popup = true;
+                        true
+                    }
+                    _ => false,
+                },
+            },
         }
     }
 
@@ -675,5 +685,23 @@ impl OverviewTab {
             })
             .collect::<Vec<_>>()
             .join(" ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyModifiers;
+
+    #[test]
+    fn test_overview_popup_close_with_esc() {
+        let mut tab = OverviewTab::new();
+        tab.show_hash_popup = true;
+
+        let key_esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let handled = tab.handle_key(key_esc, 5);
+
+        assert!(handled);
+        assert!(!tab.show_hash_popup);
     }
 }

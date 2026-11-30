@@ -18,8 +18,11 @@ use self::cfg::CfgTab;
 use self::entropy::EntropyTab;
 use self::overview::OverviewTab;
 use self::security::SecurityTab;
-use crate::tui::theme;
-use crossterm::event::{KeyCode, KeyEvent};
+use crate::tui::{
+    keybindings::{AppAction, KeyContext, Keybindings},
+    theme,
+};
+use crossterm::event::KeyEvent;
 use ratatui::{
     buffer::Buffer,
     layout::{Alignment, Constraint, Layout, Rect},
@@ -40,6 +43,16 @@ pub enum Tab {
 }
 
 impl Tab {
+    pub fn from_index(index: usize) -> Option<Self> {
+        match index {
+            0 => Some(Tab::Overview),
+            1 => Some(Tab::Security),
+            2 => Some(Tab::Disassembly),
+            3 => Some(Tab::Entropy),
+            4 => Some(Tab::Advice),
+            _ => None,
+        }
+    }
     pub fn next(self) -> Self {
         match self {
             Tab::Overview => Tab::Security,
@@ -97,67 +110,65 @@ impl DashboardScreen {
     }
 
     /// Handles keyboard events on the Dashboard.
-    /// Returns `true` if user requested returning back to Welcome screen.
-    pub fn handle_key(&mut self, key: KeyEvent) -> bool {
-        // Delegate to active tab first
-        let handled = match self.current_tab {
-            Tab::Overview => {
-                let total = self.assessment.findings.len();
-                self.overview_tab.handle_key(key.code, total)
+    /// Returns an [`AppAction`] indicating whether to stay, return to Welcome, or quit.
+    pub fn handle_key(&mut self, key: KeyEvent) -> AppAction {
+        match self.current_tab {
+            Tab::Overview
+                if self
+                    .overview_tab
+                    .handle_key(key, self.assessment.findings.len()) =>
+            {
+                AppAction::None
             }
-            Tab::Security => {
-                let total = self.analysis_result.packer_signatures.len()
-                    + self.analysis_result.string_values.len();
-                self.security_tab.handle_key(key.code, total)
+            Tab::Security
+                if self.security_tab.handle_key(
+                    key,
+                    self.analysis_result.packer_signatures.len()
+                        + self.analysis_result.string_values.len(),
+                ) =>
+            {
+                AppAction::None
             }
-            Tab::Disassembly => {
-                let cfg = self.analysis_result.cfg.as_ref();
-                self.cfg_tab.handle_key(key, cfg)
+            Tab::Disassembly
+                if self
+                    .cfg_tab
+                    .handle_key(key, self.analysis_result.cfg.as_ref()) =>
+            {
+                AppAction::None
             }
-            Tab::Entropy => {
-                let total = self.analysis_result.section_entropy.len();
-                self.entropy_tab.handle_key(key.code, total)
+            Tab::Entropy
+                if self
+                    .entropy_tab
+                    .handle_key(key, self.analysis_result.section_entropy.len()) =>
+            {
+                AppAction::None
             }
-            Tab::Advice => {
-                let total = self.assessment.recommendations.len();
-                self.advice_tab.handle_key(key.code, total)
+            Tab::Advice
+                if self
+                    .advice_tab
+                    .handle_key(key, self.assessment.recommendations.len()) =>
+            {
+                AppAction::None
             }
-        };
-
-        if handled {
-            return false;
-        }
-
-        // Global dashboard hotkeys
-        match key.code {
-            KeyCode::Char('1') => self.current_tab = Tab::Overview,
-            KeyCode::Char('2') => self.current_tab = Tab::Security,
-            KeyCode::Char('3') => self.current_tab = Tab::Disassembly,
-            KeyCode::Char('4') => self.current_tab = Tab::Entropy,
-            KeyCode::Char('5') => self.current_tab = Tab::Advice,
-            KeyCode::Tab => {
-                // If in CFG tab, tab switches pane inside CFG; otherwise switches tab
-                if self.current_tab == Tab::Disassembly {
-                    self.cfg_tab.active_pane = self.cfg_tab.active_pane.next();
-                } else {
+            _ => match Keybindings::resolve(&key, KeyContext::Normal) {
+                AppAction::CancelOrBack => AppAction::CancelOrBack,
+                AppAction::SelectTab(idx) => {
+                    if let Some(tab) = Tab::from_index(idx) {
+                        self.current_tab = tab;
+                    }
+                    AppAction::None
+                }
+                AppAction::NextTab => {
                     self.current_tab = self.current_tab.next();
+                    AppAction::None
                 }
-            }
-            KeyCode::BackTab => {
-                if self.current_tab == Tab::Disassembly {
-                    self.cfg_tab.active_pane = self.cfg_tab.active_pane.prev();
-                } else {
+                AppAction::PrevTab => {
                     self.current_tab = self.current_tab.prev();
+                    AppAction::None
                 }
-            }
-            KeyCode::Esc => {
-                // Return to Welcome screen
-                return true;
-            }
-            _ => {}
+                _ => AppAction::None,
+            },
         }
-
-        false
     }
 
     pub fn render(&mut self, area: Rect, buf: &mut Buffer) {
@@ -195,56 +206,41 @@ impl DashboardScreen {
     }
 
     fn render_tabs(&self, area: Rect, buf: &mut Buffer) {
-        let titles = vec![
+        Tabs::new(vec![
             Tab::Overview.title(),
             Tab::Security.title(),
             Tab::Disassembly.title(),
             Tab::Entropy.title(),
             Tab::Advice.title(),
-        ];
-
-        let highlight_style = Style::default()
-            .fg(match self.current_tab {
-                Tab::Overview => theme::ACCENT,
-                Tab::Security => theme::PINK,
-                Tab::Disassembly => theme::ACCENT_DIM,
-                Tab::Entropy => theme::WARNING_LIGHT,
-                Tab::Advice => theme::SUCCESS_LIGHT,
-            })
-            .add_modifier(Modifier::BOLD);
-
-        Tabs::new(titles)
-            .block(Block::bordered().title(" RBAT - BINARY ANALYSIS DASHBOARD "))
-            .highlight_style(highlight_style)
-            .select(self.current_tab as usize)
-            .divider("|")
-            .render(area, buf);
+        ])
+        .block(Block::bordered().title(" RBAT - BINARY ANALYSIS DASHBOARD "))
+        .highlight_style(
+            Style::default()
+                .fg(match self.current_tab {
+                    Tab::Overview => theme::ACCENT,
+                    Tab::Security => theme::PINK,
+                    Tab::Disassembly => theme::ACCENT_DIM,
+                    Tab::Entropy => theme::WARNING_LIGHT,
+                    Tab::Advice => theme::SUCCESS_LIGHT,
+                })
+                .add_modifier(Modifier::BOLD),
+        )
+        .select(self.current_tab as usize)
+        .divider("|")
+        .render(area, buf);
     }
 
     fn render_footer(&self, area: Rect, buf: &mut Buffer) {
-        let footer_text = match self.current_tab {
-            Tab::Disassembly => {
-                " [Tab/Arrows] Switch Pane | [Up/Down] Scroll | [/] Search | [Enter] Func Popup | [1-5] Tabs | [Esc] Welcome | [Q] Quit "
-            }
-            Tab::Security => {
-                " [Up/Down] Scroll Findings | [Enter] Finding Popup | [Tab] Next Tab | [1-5] Tabs | [Esc] Welcome | [Q] Quit "
-            }
-            Tab::Overview => {
-                " [Up/Down] Scroll Findings | [Enter] Hashes Popup | [Tab] Next Tab | [1-5] Tabs | [Esc] Welcome | [Q] Quit "
-            }
-            _ => {
-                " [Up/Down] Scroll | [Tab] Next Tab | [1-5] Tabs | [Esc] Return to Welcome | [Q] Quit "
-            }
-        };
-
-        Paragraph::new(footer_text)
-            .style(
-                Style::default()
-                    .bg(theme::SURFACE)
-                    .fg(theme::TEXT_SECONDARY),
-            )
-            .alignment(Alignment::Center)
-            .render(area, buf);
+        Paragraph::new(
+            " [Up/Down] Scroll | [Tab] Next Tab | [1-5] Tabs | [Esc] Return to Welcome | [^C] Quit ",
+        )
+        .style(
+            Style::default()
+                .bg(theme::SURFACE)
+                .fg(theme::TEXT_SECONDARY),
+        )
+        .alignment(Alignment::Center)
+        .render(area, buf);
     }
 }
 
@@ -323,5 +319,36 @@ mod tests {
         screen
             .entropy_tab
             .render(&screen.analysis_result, area, &mut buf);
+    }
+
+    #[test]
+    fn test_dashboard_handle_key() {
+        let mut screen = DashboardScreen::new(
+            AnalysisResult::default().to_owned(),
+            RiskAssessment::default(),
+        );
+
+        // 'Esc' returns AppAction::CancelOrBack
+        let key_esc = KeyEvent::new(
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        );
+        assert_eq!(screen.handle_key(key_esc), AppAction::CancelOrBack);
+
+        // '2' switches to Security tab
+        let key_2 = KeyEvent::new(
+            crossterm::event::KeyCode::Char('2'),
+            crossterm::event::KeyModifiers::NONE,
+        );
+        assert_eq!(screen.handle_key(key_2), AppAction::None);
+        assert_eq!(screen.current_tab, Tab::Security);
+
+        // Tab advances to Disassembly tab
+        let key_tab = KeyEvent::new(
+            crossterm::event::KeyCode::Tab,
+            crossterm::event::KeyModifiers::NONE,
+        );
+        assert_eq!(screen.handle_key(key_tab), AppAction::None);
+        assert_eq!(screen.current_tab, Tab::Disassembly);
     }
 }

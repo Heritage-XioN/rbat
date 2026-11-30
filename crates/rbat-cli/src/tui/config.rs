@@ -4,7 +4,11 @@
 //! disassembler backend selection, custom rules directory, FLIRT signatures directory,
 //! and severity override tables.
 
-use crate::tui::{theme, widgets::popup};
+use crate::tui::{
+    keybindings::{AppAction, KeyContext, Keybindings},
+    theme,
+    widgets::popup,
+};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     buffer::Buffer,
@@ -137,59 +141,62 @@ impl AnalyzerConfigModal {
     /// Handles keyboard events within the modal dialog.
     /// Returns `Some(true)` if saved, `Some(false)` if cancelled, or `None` to continue.
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<bool> {
-        let ctrl = key
-            .modifiers
-            .contains(crossterm::event::KeyModifiers::CONTROL);
-        if ctrl && (key.code == KeyCode::Char('c') || key.code == KeyCode::Char('C')) {
-            return Some(false);
-        }
-
-        match key.code {
-            KeyCode::Esc => Some(false),
-            KeyCode::Enter => Some(true),
-            KeyCode::Up => {
+        match Keybindings::resolve(&key, KeyContext::TextInput) {
+            AppAction::CancelOrBack | AppAction::OpenConfig => Some(false),
+            AppAction::Confirm => Some(true),
+            AppAction::NavigateUp | AppAction::PrevTab => {
                 self.active_field = self.active_field.prev();
                 None
             }
-            KeyCode::Down | KeyCode::Tab => {
+            AppAction::NavigateDown | AppAction::NextTab => {
                 self.active_field = self.active_field.next();
                 None
             }
-            KeyCode::Left | KeyCode::Right => {
-                if self.active_field == ConfigField::Backend {
-                    self.toggle_backend();
+            _ => match key.code {
+                KeyCode::Tab => {
+                    self.active_field = self.active_field.next();
+                    None
                 }
-                None
-            }
-            KeyCode::Char(c) => {
-                match self.active_field {
-                    ConfigField::Backend => {
-                        if c == ' ' {
-                            self.toggle_backend();
+                KeyCode::BackTab => {
+                    self.active_field = self.active_field.prev();
+                    None
+                }
+                KeyCode::Left | KeyCode::Right => {
+                    if self.active_field == ConfigField::Backend {
+                        self.toggle_backend();
+                    }
+                    None
+                }
+                KeyCode::Char(c) => {
+                    match self.active_field {
+                        ConfigField::Backend => {
+                            if c == ' ' {
+                                self.toggle_backend();
+                            }
+                        }
+                        ConfigField::RulesPath => self.rules_input.push(c),
+                        ConfigField::SignaturesPath => self.signatures_input.push(c),
+                        ConfigField::OverridesPath => self.overrides_input.push(c),
+                    }
+                    None
+                }
+                KeyCode::Backspace => {
+                    match self.active_field {
+                        ConfigField::Backend => {}
+                        ConfigField::RulesPath => {
+                            self.rules_input.pop();
+                        }
+                        ConfigField::SignaturesPath => {
+                            self.signatures_input.pop();
+                        }
+                        ConfigField::OverridesPath => {
+                            self.overrides_input.pop();
                         }
                     }
-                    ConfigField::RulesPath => self.rules_input.push(c),
-                    ConfigField::SignaturesPath => self.signatures_input.push(c),
-                    ConfigField::OverridesPath => self.overrides_input.push(c),
+                    None
                 }
-                None
-            }
-            KeyCode::Backspace => {
-                match self.active_field {
-                    ConfigField::Backend => {}
-                    ConfigField::RulesPath => {
-                        self.rules_input.pop();
-                    }
-                    ConfigField::SignaturesPath => {
-                        self.signatures_input.pop();
-                    }
-                    ConfigField::OverridesPath => {
-                        self.overrides_input.pop();
-                    }
-                }
-                None
-            }
-            _ => None,
+                _ => None,
+            },
         }
     }
 
@@ -361,5 +368,40 @@ impl AnalyzerConfigModal {
         ]))
         .style(Style::default().fg(theme::TEXT_SECONDARY))
         .render(chunks[4], buf);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyModifiers;
+
+    #[test]
+    fn test_config_modal_navigation_and_cancel() {
+        let config = AnalyzerSessionConfig::default();
+        let mut modal = AnalyzerConfigModal::from_config(&config);
+        assert_eq!(modal.active_field, ConfigField::Backend);
+
+        // Tab moves to RulesPath
+        let key_tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(modal.handle_key(key_tab), None);
+        assert_eq!(modal.active_field, ConfigField::RulesPath);
+
+        // BackTab moves back to Backend
+        let key_backtab = KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE);
+        assert_eq!(modal.handle_key(key_backtab), None);
+        assert_eq!(modal.active_field, ConfigField::Backend);
+
+        // Ctrl+S cancels modal
+        let key_ctrl_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        assert_eq!(modal.handle_key(key_ctrl_s), Some(false));
+
+        // Esc cancels modal
+        let key_esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(modal.handle_key(key_esc), Some(false));
+
+        // Enter saves modal
+        let key_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(modal.handle_key(key_enter), Some(true));
     }
 }

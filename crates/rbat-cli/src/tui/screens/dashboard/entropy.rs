@@ -5,8 +5,11 @@
 
 use std::rc::Rc;
 
-use crate::tui::theme;
-use crossterm::event::KeyCode;
+use crate::tui::{
+    keybindings::{AppAction, KeyContext, Keybindings},
+    theme,
+};
+use crossterm::event::KeyEvent;
 use ratatui::{
     buffer::Buffer,
     layout::{Constraint, Layout, Rect},
@@ -56,13 +59,13 @@ impl EntropyTab {
         self.table_state.select(Some(i));
     }
 
-    pub fn handle_key(&mut self, code: KeyCode, total_sections: usize) -> bool {
-        match code {
-            KeyCode::Down | KeyCode::Char('j') => {
+    pub fn handle_key(&mut self, key: KeyEvent, total_sections: usize) -> bool {
+        match Keybindings::resolve(&key, KeyContext::Normal) {
+            AppAction::NavigateDown => {
                 self.next(total_sections);
                 true
             }
-            KeyCode::Up | KeyCode::Char('k') => {
+            AppAction::NavigateUp => {
                 self.previous(total_sections);
                 true
             }
@@ -241,5 +244,25 @@ impl EntropyTab {
         ]))
         .style(Style::default().bg(theme::SURFACE))
         .render(chunks[1], buf);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyModifiers};
+
+    #[test]
+    fn test_entropy_navigation() {
+        let mut tab = EntropyTab::new();
+        assert_eq!(tab.table_state.selected(), Some(0));
+
+        let key_down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+        assert!(tab.handle_key(key_down, 5));
+        assert_eq!(tab.table_state.selected(), Some(1));
+
+        let key_k = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE);
+        assert!(tab.handle_key(key_k, 5));
+        assert_eq!(tab.table_state.selected(), Some(0));
     }
 }

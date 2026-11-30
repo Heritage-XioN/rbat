@@ -7,10 +7,12 @@
 //! - Lazy Fuzzy File Finder modal popup (`Ctrl+F`) powered by `nucleo-matcher`
 //! - Interactive Analyzer Configuration modal popup (`Ctrl+C`)
 
-use crate::tui::config::{AnalyzerConfigModal, AnalyzerSessionConfig};
-use crate::tui::theme;
-use crate::tui::widgets::banner::get_banner_text;
-use crate::tui::widgets::file_finder::FuzzyFinderModal;
+use crate::tui::{
+    config::{AnalyzerConfigModal, AnalyzerSessionConfig},
+    keybindings::{AppAction, KeyContext, Keybindings},
+    theme,
+    widgets::{banner::get_banner_text, file_finder::FuzzyFinderModal},
+};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     buffer::Buffer,
@@ -22,16 +24,6 @@ use ratatui::{
 use std::path::PathBuf;
 use std::rc::Rc;
 use tui_input::{Input, InputRequest};
-
-/// Outcome of handling an event on the Welcome screen.
-pub enum WelcomeAction {
-    /// Continue rendering Welcome screen.
-    None,
-    /// User confirmed binary path for analysis.
-    StartAnalysis(PathBuf),
-    /// User requested application exit.
-    Quit,
-}
 
 pub struct WelcomeScreen {
     pub input: Input,
@@ -122,101 +114,86 @@ impl WelcomeScreen {
         &mut self,
         key: KeyEvent,
         session_config: &mut AnalyzerSessionConfig,
-    ) -> WelcomeAction {
-        // 1. If AnalyzerConfigModal is open, delegate events to it
-        if let Some(ref mut modal) = self.config_modal {
-            if let Some(saved) = modal.handle_key(key) {
-                if saved {
-                    modal.apply_to(session_config);
+    ) -> AppAction {
+        match (&mut self.config_modal, &mut self.fuzzy_modal) {
+            (Some(modal), _) => {
+                if let Some(saved) = modal.handle_key(key) {
+                    if saved {
+                        modal.apply_to(session_config);
+                    }
+                    self.config_modal = None;
                 }
-                self.config_modal = None;
+                AppAction::None
             }
-            return WelcomeAction::None;
-        }
-
-        // 2. If FuzzyFinderModal is open, delegate events to it
-        if let Some(ref mut modal) = self.fuzzy_modal {
-            if let Some(outcome) = modal.handle_key(key) {
-                if let Some(selected_path) = outcome {
-                    self.input = Input::new(selected_path.to_string_lossy().to_string());
+            (_, Some(modal)) => {
+                if let Some(outcome) = modal.handle_key(key) {
+                    if let Some(selected_path) = outcome {
+                        self.input = Input::new(selected_path.to_string_lossy().to_string());
+                        self.error_message = None;
+                    }
+                    self.fuzzy_modal = None;
+                }
+                AppAction::None
+            }
+            (None, None) => match Keybindings::resolve(&key, KeyContext::TextInput) {
+                AppAction::OpenConfig => {
+                    self.config_modal = Some(AnalyzerConfigModal::from_config(session_config));
+                    AppAction::None
+                }
+                AppAction::OpenFinder => {
+                    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                    self.fuzzy_modal = Some(FuzzyFinderModal::new(&cwd));
+                    AppAction::None
+                }
+                AppAction::Confirm => match Self::resolve_path(self.input.value()) {
+                    Ok(resolved) => {
+                        self.error_message = None;
+                        AppAction::StartAnalysis(resolved)
+                    }
+                    Err(err) => {
+                        self.error_message = Some(err);
+                        AppAction::None
+                    }
+                },
+                AppAction::CancelOrBack if !self.input.value().is_empty() => {
+                    self.input.reset();
                     self.error_message = None;
+                    AppAction::None
                 }
-                self.fuzzy_modal = None;
-            }
-            return WelcomeAction::None;
-        }
-
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-
-        // Ctrl+C: Open Analyzer Configuration modal
-        if ctrl && (key.code == KeyCode::Char('c') || key.code == KeyCode::Char('C')) {
-            self.config_modal = Some(AnalyzerConfigModal::from_config(session_config));
-            return WelcomeAction::None;
-        }
-
-        // Ctrl+F: Open Fuzzy File Finder modal
-        if ctrl && (key.code == KeyCode::Char('f') || key.code == KeyCode::Char('F')) {
-            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            self.fuzzy_modal = Some(FuzzyFinderModal::new(&cwd));
-            return WelcomeAction::None;
-        }
-
-        // Enter: Validate path and trigger analysis
-        if key.code == KeyCode::Enter {
-            let raw_input = self.input.value();
-            match Self::resolve_path(raw_input) {
-                Ok(resolved) => {
-                    self.error_message = None;
-                    return WelcomeAction::StartAnalysis(resolved);
+                AppAction::CancelOrBack => AppAction::Quit,
+                _ => {
+                    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                    match key.code {
+                        KeyCode::Char(c) if !ctrl => {
+                            self.input.handle(InputRequest::InsertChar(c));
+                            self.error_message = None;
+                        }
+                        KeyCode::Backspace => {
+                            self.input.handle(InputRequest::DeletePrevChar);
+                            self.error_message = None;
+                        }
+                        KeyCode::Delete => {
+                            self.input.handle(InputRequest::DeleteNextChar);
+                            self.error_message = None;
+                        }
+                        KeyCode::Left => {
+                            self.input.handle(InputRequest::GoToPrevChar);
+                        }
+                        KeyCode::Right => {
+                            self.input.handle(InputRequest::GoToNextChar);
+                        }
+                        KeyCode::Home => {
+                            self.input.handle(InputRequest::GoToStart);
+                        }
+                        KeyCode::End => {
+                            self.input.handle(InputRequest::GoToEnd);
+                        }
+                        _ => {}
+                    }
+                    AppAction::None
                 }
-                Err(err) => {
-                    self.error_message = Some(err);
-                    return WelcomeAction::None;
-                }
-            }
+            },
         }
-
-        // Esc: Clear input field if populated, otherwise request exit
-        if key.code == KeyCode::Esc {
-            if !self.input.value().is_empty() {
-                self.input.reset();
-                self.error_message = None;
-            } else {
-                return WelcomeAction::Quit;
-            }
-            return WelcomeAction::None;
-        }
-
-        // Standard text editing inside input field (ignoring control combos)
-        match key.code {
-            KeyCode::Char(c) if !ctrl => {
-                self.input.handle(InputRequest::InsertChar(c));
-                self.error_message = None;
-            }
-            KeyCode::Backspace => {
-                self.input.handle(InputRequest::DeletePrevChar);
-                self.error_message = None;
-            }
-            KeyCode::Delete => {
-                self.input.handle(InputRequest::DeleteNextChar);
-                self.error_message = None;
-            }
-            KeyCode::Left => {
-                self.input.handle(InputRequest::GoToPrevChar);
-            }
-            KeyCode::Right => {
-                self.input.handle(InputRequest::GoToNextChar);
-            }
-            KeyCode::Home => {
-                self.input.handle(InputRequest::GoToStart);
-            }
-            KeyCode::End => {
-                self.input.handle(InputRequest::GoToEnd);
-            }
-            _ => {}
-        }
-
-        WelcomeAction::None
     }
 
     fn input_border_color(&self) -> Color {
@@ -375,10 +352,10 @@ impl WelcomeScreen {
         .alignment(Alignment::Left)
         .render(tag_cols[0], buf);
 
-        // Right shortcuts: [^C] Config   [^F] Browse
+        // Right shortcuts: [^S] Config   [^F] Browse
         Paragraph::new(Line::from(vec![
             Span::styled(
-                "[^C] ",
+                "[^S] ",
                 Style::default()
                     .fg(theme::PINK)
                     .add_modifier(Modifier::BOLD),
@@ -435,7 +412,7 @@ impl WelcomeScreen {
             ),
             Span::raw("Analyze   "),
             Span::styled(
-                "[^Q] ",
+                "[^C] ",
                 Style::default()
                     .fg(theme::DANGER_LIGHT)
                     .add_modifier(Modifier::BOLD),
@@ -503,16 +480,16 @@ mod tests {
     }
 
     #[test]
-    fn test_typing_c_does_not_open_modal() {
+    fn test_typing_s_does_not_open_modal() {
         let mut screen = WelcomeScreen::new();
         let mut config = AnalyzerSessionConfig::default();
 
-        // Typing 'c' should insert 'c' into input, NOT open config modal
-        let key_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE);
-        let action = screen.handle_key(key_c, &mut config);
+        // Typing 's' should insert 's' into input, NOT open config modal
+        let key_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE);
+        let action = screen.handle_key(key_s, &mut config);
 
-        assert!(matches!(action, WelcomeAction::None));
-        assert_eq!(screen.input.value(), "c");
+        assert!(matches!(action, AppAction::None));
+        assert_eq!(screen.input.value(), "s");
         assert!(screen.config_modal.is_none());
         assert!(screen.fuzzy_modal.is_none());
     }
@@ -525,20 +502,20 @@ mod tests {
         let key_f = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE);
         let action = screen.handle_key(key_f, &mut config);
 
-        assert!(matches!(action, WelcomeAction::None));
+        assert!(matches!(action, AppAction::None));
         assert_eq!(screen.input.value(), "f");
         assert!(screen.fuzzy_modal.is_none());
     }
 
     #[test]
-    fn test_ctrl_c_opens_config_modal() {
+    fn test_ctrl_s_opens_config_modal() {
         let mut screen = WelcomeScreen::new();
         let mut config = AnalyzerSessionConfig::default();
 
-        let key_ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-        let action = screen.handle_key(key_ctrl_c, &mut config);
+        let key_ctrl_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        let action = screen.handle_key(key_ctrl_s, &mut config);
 
-        assert!(matches!(action, WelcomeAction::None));
+        assert!(matches!(action, AppAction::None));
         assert!(screen.config_modal.is_some());
     }
 
@@ -550,7 +527,7 @@ mod tests {
         let key_ctrl_f = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL);
         let action = screen.handle_key(key_ctrl_f, &mut config);
 
-        assert!(matches!(action, WelcomeAction::None));
+        assert!(matches!(action, AppAction::None));
         assert!(screen.fuzzy_modal.is_some());
     }
 
@@ -563,7 +540,7 @@ mod tests {
         let key_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         let action = screen.handle_key(key_enter, &mut config);
 
-        assert!(matches!(action, WelcomeAction::None));
+        assert!(matches!(action, AppAction::None));
         assert!(screen.error_message.is_some());
         assert!(
             screen
@@ -584,7 +561,7 @@ mod tests {
         let action = screen.handle_key(key_enter, &mut config);
 
         match action {
-            WelcomeAction::StartAnalysis(path) => {
+            AppAction::StartAnalysis(path) => {
                 assert!(path.ends_with("Cargo.toml"));
             }
             _ => panic!("Expected StartAnalysis action"),

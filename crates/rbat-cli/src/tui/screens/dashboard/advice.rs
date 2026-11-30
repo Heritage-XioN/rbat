@@ -3,8 +3,11 @@
 //! Renders actionable threat remediation steps and analyst guidance as
 //! numbered recommendation cards with a summary header and scroll indicator.
 
-use crate::tui::theme;
-use crossterm::event::KeyCode;
+use crate::tui::{
+    keybindings::{AppAction, KeyContext, Keybindings},
+    theme,
+};
+use crossterm::event::KeyEvent;
 use ratatui::{
     buffer::Buffer,
     layout::{Alignment, Rect},
@@ -54,13 +57,13 @@ impl AdviceTab {
         self.list_state.select(Some(i));
     }
 
-    pub fn handle_key(&mut self, code: KeyCode, total_recs: usize) -> bool {
-        match code {
-            KeyCode::Down | KeyCode::Char('j') => {
+    pub fn handle_key(&mut self, key: KeyEvent, total_recs: usize) -> bool {
+        match Keybindings::resolve(&key, KeyContext::Normal) {
+            AppAction::NavigateDown => {
                 self.next(total_recs);
                 true
             }
-            KeyCode::Up | KeyCode::Char('k') => {
+            AppAction::NavigateUp => {
                 self.previous(total_recs);
                 true
             }
@@ -148,5 +151,25 @@ impl AdviceTab {
             buf,
             &mut self.list_state,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyModifiers};
+
+    #[test]
+    fn test_advice_navigation() {
+        let mut tab = AdviceTab::new();
+        assert_eq!(tab.list_state.selected(), Some(0));
+
+        let key_down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+        assert!(tab.handle_key(key_down, 5));
+        assert_eq!(tab.list_state.selected(), Some(1));
+
+        let key_k = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE);
+        assert!(tab.handle_key(key_k, 5));
+        assert_eq!(tab.list_state.selected(), Some(0));
     }
 }

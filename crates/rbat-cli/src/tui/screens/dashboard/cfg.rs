@@ -11,9 +11,12 @@
 
 use std::rc::Rc;
 
-use crate::tui::theme;
 use crate::tui::widgets::file_finder::fuzzy_match_indices;
 use crate::tui::widgets::popup;
+use crate::tui::{
+    keybindings::{AppAction, KeyContext, Keybindings},
+    theme,
+};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     buffer::Buffer,
@@ -190,81 +193,66 @@ impl CfgTab {
 
     /// Handles keyboard events on the CFG tab.
     pub fn handle_key(&mut self, key: KeyEvent, cfg: Option<&ControlFlowGraph>) -> bool {
-        // If popup is open, close it on Esc/Enter
-        if self.show_function_popup {
-            if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
-                self.show_function_popup = false;
-                return true;
-            }
-            return false;
-        }
-
-        // Search input mode
-        if self.search_active {
-            match key.code {
-                KeyCode::Esc => {
+        match (self.show_function_popup, self.search_active) {
+            (true, _) => match Keybindings::resolve(&key, KeyContext::Modal) {
+                AppAction::ClosePopup => {
+                    self.show_function_popup = false;
+                    true
+                }
+                _ => false,
+            },
+            (false, true) => match Keybindings::resolve(&key, KeyContext::TextInput) {
+                AppAction::CancelOrBack => {
                     self.search_active = false;
                     self.search_query.clear();
                     self.filter_functions();
-                    return true;
+                    true
                 }
-                KeyCode::Enter => {
+                AppAction::Confirm => {
                     self.search_active = false;
-                    return true;
+                    true
                 }
-                KeyCode::Backspace => {
-                    self.search_query.pop();
-                    self.filter_functions();
-                    return true;
+                _ => match key.code {
+                    KeyCode::Backspace => {
+                        self.search_query.pop();
+                        self.filter_functions();
+                        true
+                    }
+                    KeyCode::Char(c) => {
+                        self.search_query.push(c);
+                        self.filter_functions();
+                        true
+                    }
+                    _ => false,
+                },
+            },
+            (false, false) => match Keybindings::resolve(&key, KeyContext::Normal) {
+                AppAction::TriggerSearch => {
+                    self.search_active = true;
+                    true
                 }
-                KeyCode::Char(c) => {
-                    self.search_query.push(c);
-                    self.filter_functions();
-                    return true;
-                }
-                _ => return false,
-            }
-        }
-
-        let ctrl = key
-            .modifiers
-            .contains(crossterm::event::KeyModifiers::CONTROL);
-
-        // Search trigger (/ or Ctrl+F)
-        if key.code == KeyCode::Char('/')
-            || (ctrl && (key.code == KeyCode::Char('f') || key.code == KeyCode::Char('F')))
-        {
-            self.search_active = true;
-            return true;
-        }
-
-        // Regular navigation mode
-        match key.code {
-            KeyCode::Enter => {
-                if self.selected_function().is_some() {
+                AppAction::Confirm if self.selected_function().is_some() => {
                     self.show_function_popup = true;
                     true
-                } else {
-                    false
                 }
-            }
-            KeyCode::Tab | KeyCode::Right => {
-                self.active_pane = self.active_pane.next();
-                true
-            }
-            KeyCode::BackTab | KeyCode::Left => {
-                self.active_pane = self.active_pane.prev();
-                true
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.scroll_down(cfg);
-                true
-            }
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.scroll_up(cfg);
-                true
-            }
-            _ => false,
+                AppAction::NavigateRight => {
+                    self.active_pane = self.active_pane.next();
+                    true
+                }
+                AppAction::NavigateLeft => {
+                    self.active_pane = self.active_pane.prev();
+                    true
+                }
+                AppAction::NavigateDown => {
+                    self.scroll_down(cfg);
+                    true
+                }
+                AppAction::NavigateUp => {
+                    self.scroll_up(cfg);
+                    true
+                }
+                _ => false,
+            },
         }
     }
 
@@ -737,5 +725,52 @@ impl CfgTab {
                     .style(Style::default().bg(theme::CARD)),
             )
             .render(popup_area, buf);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyModifiers;
+
+    #[test]
+    fn test_cfg_popup_close_with_esc() {
+        let mut tab = CfgTab::new();
+        tab.show_function_popup = true;
+
+        let key_esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let handled = tab.handle_key(key_esc, None);
+
+        assert!(handled);
+        assert!(!tab.show_function_popup);
+    }
+
+    #[test]
+    fn test_cfg_search_typing_q_does_not_close() {
+        let mut tab = CfgTab::new();
+        tab.search_active = true;
+
+        let key_q = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE);
+        let handled = tab.handle_key(key_q, None);
+
+        assert!(handled);
+        assert!(tab.search_active);
+        assert_eq!(tab.search_query, "q");
+    }
+
+    #[test]
+    fn test_cfg_search_triggers() {
+        let mut tab = CfgTab::new();
+        assert!(!tab.search_active);
+
+        let key_slash = KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE);
+        let handled = tab.handle_key(key_slash, None);
+        assert!(handled);
+        assert!(tab.search_active);
+
+        let key_esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let handled_esc = tab.handle_key(key_esc, None);
+        assert!(handled_esc);
+        assert!(!tab.search_active);
     }
 }
