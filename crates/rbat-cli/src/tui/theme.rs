@@ -2,8 +2,6 @@
 //!
 //! Matched to the Next.js client CSS variables for visual consistency across terminal and web.
 
-#![allow(dead_code)]
-
 use ratatui::style::Color;
 
 // Surfaces & borders
