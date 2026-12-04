@@ -1,7 +1,7 @@
 //! # Analysis Progress Screen
 //!
-//! Renders real-time progress updates received from the background analysis thread.
-//! Displays an animated gauge, event log of completed plugin stages, and status messages.
+//! Renders real-time progress updates received from the background analysis thread,
+//! displaying the event log of completed plugin stages and status/error messages.
 
 use crate::tui::theme;
 use ratatui::{
@@ -11,10 +11,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, List, ListItem, Paragraph, Widget},
 };
-use std::{path::PathBuf, rc::Rc};
-
-/// Total known stages in the streaming static analysis pipeline.
-const TOTAL_STAGES: usize = 11; // 10 plugins + 1 capa rule evaluation stage
+use std::path::PathBuf;
 
 /// A log item recorded during the streaming analysis.
 #[derive(Debug, Clone)]
@@ -26,8 +23,6 @@ pub struct ProgressLogEntry {
 pub struct ProgressScreen {
     pub target_path: PathBuf,
     pub logs: Vec<ProgressLogEntry>,
-    pub completed_stages: usize,
-    pub is_finished: bool,
     pub error: Option<String>,
     pub spinner_tick: usize,
 }
@@ -40,8 +35,6 @@ impl ProgressScreen {
                 message: "Initializing binary analysis pipeline...".to_string(),
                 is_completion: false,
             }],
-            completed_stages: 0,
-            is_finished: false,
             error: None,
             spinner_tick: 0,
         }
@@ -52,7 +45,6 @@ impl ProgressScreen {
         if let Some(first) = self.logs.first_mut() {
             first.is_completion = true;
         }
-        self.completed_stages = (self.completed_stages + 1).min(TOTAL_STAGES);
         self.logs.push(ProgressLogEntry {
             message,
             is_completion: true,
@@ -65,34 +57,34 @@ impl ProgressScreen {
             first.is_completion = true;
         }
         self.error = Some(err);
-        self.is_finished = true;
     }
 
     /// Advances the spinner animation frame.
-    pub fn tick(&mut self) {
+    pub const fn tick(&mut self) {
         self.spinner_tick = self.spinner_tick.wrapping_add(1);
     }
 
-    fn spinner_char(&self) -> &'static str {
+    const fn spinner_char(&self) -> &'static str {
         const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
         SPINNER[self.spinner_tick % SPINNER.len()]
     }
 
-    fn setup_layout(area: Rect) -> Rc<[Rect]> {
+    fn setup_layout(area: Rect) -> [Rect; 3] {
         Layout::vertical([
             Constraint::Length(3), // Header with target path
             Constraint::Min(6),    // Event log
             Constraint::Length(2), // Status / error footer
         ])
-        .split(area)
+        .areas(area)
     }
 
     /// Renders the progress screen.
     pub fn render(&self, area: Rect, buf: &mut Buffer) {
-        let chunks = Self::setup_layout(area);
-        // ===================================================
-        // 1. Header block
-        // ================================================
+        let [header_area, log_area, footer_area] = Self::setup_layout(area);
+
+        // =========================================
+        // Header block
+        // ========================================
         Paragraph::new(Line::from(vec![
             Span::styled(" Target: ", Style::default().fg(theme::TEXT_SECONDARY)),
             Span::styled(
@@ -113,11 +105,11 @@ impl ProgressScreen {
                         .add_modifier(Modifier::BOLD),
                 )),
         )
-        .render(chunks[0], buf);
+        .render(header_area, buf);
 
-        // =================================================================
-        // 3. Event Log
-        // ==============================================================
+        // =========================================
+        // Event Log
+        // =========================================
         List::new(self.logs.iter().map(|entry| {
             let symbol = if entry.is_completion {
                 Span::styled("✓ ", Style::default().fg(theme::SUCCESS_LIGHT))
@@ -135,40 +127,76 @@ impl ProgressScreen {
                 .border_style(Style::default().fg(theme::BORDER))
                 .title(" Live Analysis Event Stream "),
         )
-        .render(chunks[1], buf);
+        .render(log_area, buf);
 
-        // =====================================================
-        // 4. Status / Error Footer
-        // =====================================================
-        if let Some(ref err) = self.error {
-            Paragraph::new(Line::from(vec![
-                Span::styled(
-                    " ❌ Analysis Failed: ",
-                    Style::default()
-                        .fg(theme::DANGER)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(err),
-                Span::styled(
-                    "  [Esc] Return to Welcome",
-                    Style::default().fg(theme::TEXT_SECONDARY),
-                ),
-            ]))
-            .style(Style::default().bg(theme::SURFACE))
-            .render(chunks[2], buf);
-        } else {
-            Paragraph::new(Line::from(vec![
-                Span::styled(
-                    format!(" {} ", self.spinner_char()),
-                    Style::default().fg(theme::PINK),
-                ),
-                Span::styled(
-                    "Executing concurrent heuristic plugins and capa behavioral evaluation...",
-                    Style::default().fg(theme::TEXT_SECONDARY),
-                ),
-            ]))
-            .style(Style::default().bg(theme::SURFACE))
-            .render(chunks[2], buf);
-        }
+        // ============================================
+        // Status / Error Footer
+        // ===========================================
+        Paragraph::new(self.error.as_deref().map_or_else(
+            || {
+                Line::from(vec![
+                    Span::styled(
+                        format!(" {} ", self.spinner_char()),
+                        Style::default().fg(theme::PINK),
+                    ),
+                    Span::styled(
+                        "Executing concurrent heuristic plugins and capa behavioral evaluation...",
+                        Style::default().fg(theme::TEXT_SECONDARY),
+                    ),
+                ])
+            },
+            |err| {
+                Line::from(vec![
+                    Span::styled(
+                        " ❌ Analysis Failed: ",
+                        Style::default()
+                            .fg(theme::DANGER)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(err),
+                    Span::styled(
+                        "  [Esc] Return to Welcome",
+                        Style::default().fg(theme::TEXT_SECONDARY),
+                    ),
+                ])
+            },
+        ))
+        .style(Style::default().bg(theme::SURFACE))
+        .render(footer_area, buf);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_progress_push_event_and_error() {
+        let mut screen = ProgressScreen::new(PathBuf::from("sample.exe"));
+        assert!(!screen.logs[0].is_completion);
+        assert!(screen.error.is_none());
+
+        screen.tick();
+        assert_eq!(screen.spinner_tick, 1);
+
+        screen.push_event("Computed hashes".to_string());
+        assert!(screen.logs[0].is_completion);
+        assert_eq!(screen.logs.len(), 2);
+        assert!(screen.logs[1].is_completion);
+
+        screen.set_error("Failed to read".to_string());
+        assert_eq!(screen.error.as_deref(), Some("Failed to read"));
+    }
+
+    #[test]
+    fn test_progress_render_running_and_error() {
+        let area = Rect::new(0, 0, 80, 20);
+        let mut buf = Buffer::empty(area);
+
+        let mut screen = ProgressScreen::new(PathBuf::from("sample.exe"));
+        screen.render(area, &mut buf);
+
+        screen.set_error("Read failure".to_string());
+        screen.render(area, &mut buf);
     }
 }
