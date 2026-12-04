@@ -46,17 +46,11 @@ pub struct TuiApp {
     pub session_config: AnalyzerSessionConfig,
 }
 
-impl Default for TuiApp {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl TuiApp {
     /// Creates a new TUI application starting on the Welcome screen.
     pub fn new() -> Self {
         Self {
-            phase: AppPhase::Welcome(WelcomeScreen::new()),
+            phase: AppPhase::Welcome(WelcomeScreen::default()),
             session_config: AnalyzerSessionConfig::default(),
         }
     }
@@ -104,12 +98,12 @@ impl TuiApp {
                     }
                     AppPhase::Progress(screen, _) => {
                         if global_action == AppAction::CancelOrBack && screen.error.is_some() {
-                            self.phase = AppPhase::Welcome(WelcomeScreen::new());
+                            self.phase = AppPhase::Welcome(WelcomeScreen::default());
                         }
                     }
                     AppPhase::Dashboard(screen) => {
                         if screen.handle_key(key) == AppAction::CancelOrBack {
-                            self.phase = AppPhase::Welcome(WelcomeScreen::new());
+                            self.phase = AppPhase::Welcome(WelcomeScreen::default());
                         }
                     }
                 }

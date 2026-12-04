@@ -38,10 +38,6 @@ pub struct WelcomeScreen {
 }
 
 impl WelcomeScreen {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Resolves `self.input` (relative, absolute, quoted, or tilde-expanded)
     /// to an existing file `PathBuf`, updating `self.input_valid`.
     pub fn resolve_path(&mut self) -> Result<PathBuf, String> {
@@ -410,7 +406,7 @@ mod tests {
         let file_path = temp.path().join("sample.bin");
         File::create(&file_path).unwrap();
 
-        let mut screen = WelcomeScreen::new();
+        let mut screen = WelcomeScreen::default();
 
         screen.input = Input::new(file_path.to_string_lossy().into_owned());
         assert_eq!(screen.resolve_path().unwrap(), file_path);
@@ -429,7 +425,7 @@ mod tests {
         File::create(&file_path).unwrap();
         let raw_path = file_path.to_string_lossy();
 
-        let mut screen = WelcomeScreen::new();
+        let mut screen = WelcomeScreen::default();
 
         screen.input = Input::new(format!("  \"{raw_path}\"  "));
         assert!(
@@ -454,7 +450,7 @@ mod tests {
     #[test]
     fn test_resolve_path_directory_and_nonexistent() {
         let temp = tempfile::tempdir().unwrap();
-        let mut screen = WelcomeScreen::new();
+        let mut screen = WelcomeScreen::default();
 
         screen.input = Input::new(temp.path().to_string_lossy().into_owned());
         let dir_res = screen.resolve_path();
@@ -472,8 +468,8 @@ mod tests {
 
     #[test]
     fn test_typing_s_does_not_open_modal_and_alt_is_ignored() {
-        let mut screen = WelcomeScreen::new();
         let mut config = AnalyzerSessionConfig::default();
+        let mut screen = WelcomeScreen::default();
 
         // Typing 's' should insert 's' into input, NOT open config modal
         let key_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE);
@@ -492,7 +488,7 @@ mod tests {
 
     #[test]
     fn test_typing_f_does_not_open_modal() {
-        let mut screen = WelcomeScreen::new();
+        let mut screen = WelcomeScreen::default();
         let mut config = AnalyzerSessionConfig::default();
 
         let key_f = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE);
@@ -505,7 +501,7 @@ mod tests {
 
     #[test]
     fn test_ctrl_s_opens_config_modal() {
-        let mut screen = WelcomeScreen::new();
+        let mut screen = WelcomeScreen::default();
         let mut config = AnalyzerSessionConfig::default();
 
         let key_ctrl_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
@@ -517,7 +513,7 @@ mod tests {
 
     #[test]
     fn test_ctrl_f_opens_fuzzy_modal() {
-        let mut screen = WelcomeScreen::new();
+        let mut screen = WelcomeScreen::default();
         let mut config = AnalyzerSessionConfig::default();
 
         let key_ctrl_f = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL);
@@ -532,7 +528,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let missing = temp.path().join("non_existent_binary.elf");
 
-        let mut screen = WelcomeScreen::new();
+        let mut screen = WelcomeScreen::default();
         let mut config = AnalyzerSessionConfig::default();
 
         screen.input = Input::new(missing.to_string_lossy().into_owned());
@@ -556,7 +552,7 @@ mod tests {
         let target = temp.path().join("sample.bin");
         File::create(&target).unwrap();
 
-        let mut screen = WelcomeScreen::new();
+        let mut screen = WelcomeScreen::default();
         let mut config = AnalyzerSessionConfig::default();
 
         screen.input = Input::new(target.to_string_lossy().into_owned());
@@ -573,7 +569,7 @@ mod tests {
 
     #[test]
     fn test_mid_string_cursor_rendering_and_esc_behavior() {
-        let mut screen = WelcomeScreen::new();
+        let mut screen = WelcomeScreen::default();
         let mut config = AnalyzerSessionConfig::default();
 
         screen.handle_key(
