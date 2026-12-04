@@ -18,7 +18,8 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph, Widget},
 };
 use rbat::prelude::*;
-use std::{path::PathBuf, rc::Rc};
+use std::path::{Path, PathBuf};
+use tui_input::Input;
 
 /// Session-persistent analyzer builder configuration.
 #[derive(Debug, Clone, Default)]
@@ -34,9 +35,9 @@ pub struct AnalyzerSessionConfig {
 }
 
 impl AnalyzerSessionConfig {
-    /// Builds an Analyzer configured with these session settings.
-    pub fn build_analyzer(self) -> Result<Analyzer, color_eyre::Report> {
-        let mut builder = Analyzer::builder().with_backend(self.backend);
+    /// Builds an `Analyzer` configured with these session settings.
+    pub fn build_analyzer(&self) -> Result<Analyzer, color_eyre::Report> {
+        let mut builder = Analyzer::builder().with_backend(self.backend.clone());
         if let Some(ref dir) = self.custom_rules_dir {
             builder = builder.with_rules(dir)?;
         }
@@ -65,33 +66,41 @@ pub enum ConfigField {
 }
 
 impl ConfigField {
-    pub fn next(self) -> Self {
+    pub const fn next(self) -> Self {
         match self {
-            ConfigField::Backend => ConfigField::RulesPath,
-            ConfigField::RulesPath => ConfigField::SignaturesPath,
-            ConfigField::SignaturesPath => ConfigField::OverridesPath,
-            ConfigField::OverridesPath => ConfigField::Backend,
+            Self::Backend => Self::RulesPath,
+            Self::RulesPath => Self::SignaturesPath,
+            Self::SignaturesPath => Self::OverridesPath,
+            Self::OverridesPath => Self::Backend,
         }
     }
 
-    pub fn prev(self) -> Self {
+    pub const fn prev(self) -> Self {
         match self {
-            ConfigField::Backend => ConfigField::OverridesPath,
-            ConfigField::RulesPath => ConfigField::Backend,
-            ConfigField::SignaturesPath => ConfigField::RulesPath,
-            ConfigField::OverridesPath => ConfigField::SignaturesPath,
+            Self::Backend => Self::OverridesPath,
+            Self::RulesPath => Self::Backend,
+            Self::SignaturesPath => Self::RulesPath,
+            Self::OverridesPath => Self::SignaturesPath,
         }
     }
 }
 
-/// Interactive modal dialog for modifying AnalyzerSessionConfig.
+/// Outcome of handling a key event inside [`AnalyzerConfigModal`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigOutcome {
+    Active,
+    Cancelled,
+    Saved,
+}
+
+/// Interactive modal dialog for modifying [`AnalyzerSessionConfig`].
 #[derive(Debug, Clone)]
 pub struct AnalyzerConfigModal {
     pub active_field: ConfigField,
     pub backend: DisassemblerBackend,
-    pub rules_input: String,
-    pub signatures_input: String,
-    pub overrides_input: String,
+    pub rules_input: Input,
+    pub signatures_input: Input,
+    pub overrides_input: Input,
 }
 
 impl AnalyzerConfigModal {
@@ -99,103 +108,64 @@ impl AnalyzerConfigModal {
         Self {
             active_field: ConfigField::Backend,
             backend: config.backend.clone(),
-            rules_input: config
-                .custom_rules_dir
-                .as_ref()
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default(),
-            signatures_input: config
-                .custom_signatures_dir
-                .as_ref()
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default(),
-            overrides_input: config
-                .severity_overrides_file
-                .as_ref()
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default(),
+            rules_input: Self::path_to_input(config.custom_rules_dir.as_deref()),
+            signatures_input: Self::path_to_input(config.custom_signatures_dir.as_deref()),
+            overrides_input: Self::path_to_input(config.severity_overrides_file.as_deref()),
         }
     }
 
     /// Applies modal input back to the session configuration.
     pub fn apply_to(&self, config: &mut AnalyzerSessionConfig) {
         config.backend = self.backend.clone();
-        config.custom_rules_dir = if self.rules_input.trim().is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(self.rules_input.trim()))
-        };
-        config.custom_signatures_dir = if self.signatures_input.trim().is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(self.signatures_input.trim()))
-        };
-        config.severity_overrides_file = if self.overrides_input.trim().is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(self.overrides_input.trim()))
-        };
+        config.custom_rules_dir = Self::parse_optional_path(&self.rules_input);
+        config.custom_signatures_dir = Self::parse_optional_path(&self.signatures_input);
+        config.severity_overrides_file = Self::parse_optional_path(&self.overrides_input);
+    }
+
+    fn path_to_input(path: Option<&Path>) -> Input {
+        Input::new(path.map_or_else(String::new, |p| p.to_string_lossy().into_owned()))
+    }
+
+    fn parse_optional_path(input: &Input) -> Option<PathBuf> {
+        let trimmed = input.value().trim();
+        (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+    }
+
+    const fn active_input_mut(&mut self) -> Option<&mut Input> {
+        match self.active_field {
+            ConfigField::Backend => None,
+            ConfigField::RulesPath => Some(&mut self.rules_input),
+            ConfigField::SignaturesPath => Some(&mut self.signatures_input),
+            ConfigField::OverridesPath => Some(&mut self.overrides_input),
+        }
     }
 
     /// Handles keyboard events within the modal dialog.
-    /// Returns `Some(true)` if saved, `Some(false)` if cancelled, or `None` to continue.
-    pub fn handle_key(&mut self, key: KeyEvent) -> Option<bool> {
+    pub fn handle_key(&mut self, key: KeyEvent) -> ConfigOutcome {
         match Keybindings::resolve(&key, KeyContext::TextInput) {
-            AppAction::CancelOrBack | AppAction::OpenConfig => Some(false),
-            AppAction::Confirm => Some(true),
+            AppAction::CancelOrBack | AppAction::OpenConfig => ConfigOutcome::Cancelled,
+            AppAction::Confirm => ConfigOutcome::Saved,
             AppAction::NavigateUp | AppAction::PrevTab => {
                 self.active_field = self.active_field.prev();
-                None
+                ConfigOutcome::Active
             }
             AppAction::NavigateDown | AppAction::NextTab => {
                 self.active_field = self.active_field.next();
-                None
+                ConfigOutcome::Active
             }
-            _ => match key.code {
-                KeyCode::Tab => {
-                    self.active_field = self.active_field.next();
-                    None
+            _ => {
+                if let Some(input) = self.active_input_mut() {
+                    text_input::handle_text_input(input, key);
+                } else if matches!(key.code, KeyCode::Left | KeyCode::Right)
+                    || (key.code == KeyCode::Char(' ')
+                        && !key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT))
+                {
+                    self.toggle_backend();
                 }
-                KeyCode::BackTab => {
-                    self.active_field = self.active_field.prev();
-                    None
-                }
-                KeyCode::Left | KeyCode::Right => {
-                    if self.active_field == ConfigField::Backend {
-                        self.toggle_backend();
-                    }
-                    None
-                }
-                KeyCode::Char(c) => {
-                    match self.active_field {
-                        ConfigField::Backend => {
-                            if c == ' ' {
-                                self.toggle_backend();
-                            }
-                        }
-                        ConfigField::RulesPath => self.rules_input.push(c),
-                        ConfigField::SignaturesPath => self.signatures_input.push(c),
-                        ConfigField::OverridesPath => self.overrides_input.push(c),
-                    }
-                    None
-                }
-                KeyCode::Backspace => {
-                    match self.active_field {
-                        ConfigField::Backend => {}
-                        ConfigField::RulesPath => {
-                            self.rules_input.pop();
-                        }
-                        ConfigField::SignaturesPath => {
-                            self.signatures_input.pop();
-                        }
-                        ConfigField::OverridesPath => {
-                            self.overrides_input.pop();
-                        }
-                    }
-                    None
-                }
-                _ => None,
-            },
+                ConfigOutcome::Active
+            }
         }
     }
 
@@ -204,37 +174,30 @@ impl AnalyzerConfigModal {
         {
             self.backend = match self.backend {
                 DisassemblerBackend::Capstone => DisassemblerBackend::Iced,
-                DisassemblerBackend::Iced => DisassemblerBackend::Capstone,
-                _ => DisassemblerBackend::Capstone,
+                DisassemblerBackend::Iced | DisassemblerBackend::Custom(_) => {
+                    DisassemblerBackend::Capstone
+                }
             };
         }
     }
 
-    fn border_color(is_true: bool) -> Color {
-        if is_true {
-            theme::ACCENT
-        } else {
-            theme::BORDER
-        }
-    }
-
-    fn setup_layout(area: Rect, buf: &mut Buffer) -> Rc<[Rect]> {
-        let popup_area = popup::centered_rect_fixed(66, 18, area);
-        popup::clear_area(popup_area, buf);
-
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(theme::ACCENT))
-            .title(Span::styled(
-                " ANALYZER BUILDER SETTINGS (Persists for session) ",
-                Style::default()
-                    .fg(theme::PINK)
-                    .add_modifier(Modifier::BOLD),
-            ))
-            .style(Style::default().bg(theme::CARD));
-
-        let inner = block.inner(popup_area);
-        block.render(popup_area, buf);
+    fn setup_layout(area: Rect, buf: &mut Buffer) -> [Rect; 5] {
+        let inner = popup::render_popup_frame(
+            66,
+            18,
+            area,
+            buf,
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(theme::ACCENT))
+                .title(Span::styled(
+                    " ANALYZER BUILDER SETTINGS (Persists for session) ",
+                    Style::default()
+                        .fg(theme::PINK)
+                        .add_modifier(Modifier::BOLD),
+                ))
+                .style(Style::default().bg(theme::CARD)),
+        );
 
         Layout::vertical([
             Constraint::Length(3), // Backend
@@ -243,37 +206,97 @@ impl AnalyzerConfigModal {
             Constraint::Length(3), // Overrides
             Constraint::Min(1),    // Footer/help
         ])
-        .split(inner)
+        .areas(inner)
+    }
+
+    const fn border_color(is_focused: bool) -> Color {
+        if is_focused {
+            theme::ACCENT
+        } else {
+            theme::BORDER
+        }
+    }
+
+    fn backend_radio_span(
+        selected: bool,
+        active_label: &'static str,
+        idle_label: &'static str,
+    ) -> Span<'static> {
+        if selected {
+            Span::styled(
+                active_label,
+                Style::default()
+                    .fg(theme::SUCCESS_LIGHT)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::styled(idle_label, Style::default().fg(theme::MUTED))
+        }
+    }
+
+    fn render_path_field(
+        &self,
+        field: ConfigField,
+        title: &'static str,
+        input: &Input,
+        placeholder: &'static str,
+        area: Rect,
+        buf: &mut Buffer,
+    ) {
+        Paragraph::new(if self.active_field == field {
+            text_input::input_line(
+                Span::raw(" > "),
+                input,
+                Style::default().fg(theme::TEXT),
+                Style::default().fg(theme::BG).bg(theme::ACCENT),
+            )
+        } else {
+            Line::from(vec![
+                Span::raw(" > "),
+                if input.value().is_empty() {
+                    Span::styled(placeholder, Style::default().fg(theme::MUTED))
+                } else {
+                    Span::styled(input.value(), Style::default().fg(theme::TEXT))
+                },
+            ])
+        })
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Self::border_color(self.active_field == field)))
+                .title(title),
+        )
+        .render(area, buf);
     }
 
     /// Renders the modal dialog over `area`.
     pub fn render(&self, area: Rect, buf: &mut Buffer) {
-        let chunks = Self::setup_layout(area, buf);
-        // ================================================
-        // 1. Backend selector
-        // ================================================
+        let [
+            backend_area,
+            rules_area,
+            sigs_area,
+            overrides_area,
+            footer_area,
+        ] = Self::setup_layout(area, buf);
+
+        // =============================================
+        // Backend selector
+        // ============================================
         Paragraph::new(Line::from(vec![
-            if matches!(self.backend, DisassemblerBackend::Capstone) {
-                Span::styled(
-                    " [●] Capstone (Multi-Arch) ",
-                    Style::default()
-                        .fg(theme::SUCCESS_LIGHT)
-                        .add_modifier(Modifier::BOLD),
-                )
-            } else {
-                Span::styled(" [ ] Capstone ", Style::default().fg(theme::MUTED))
-            },
+            #[cfg(feature = "backend-capstone")]
+            Self::backend_radio_span(
+                matches!(self.backend, DisassemblerBackend::Capstone),
+                " [●] Capstone (Multi-Arch) ",
+                " [ ] Capstone ",
+            ),
+            #[cfg(all(feature = "backend-capstone", feature = "backend-iced"))]
             Span::raw("   "),
-            if matches!(self.backend, DisassemblerBackend::Iced) {
-                Span::styled(
-                    " [●] Iced (x86/x64 Fast) ",
-                    Style::default()
-                        .fg(theme::SUCCESS_LIGHT)
-                        .add_modifier(Modifier::BOLD),
-                )
-            } else {
-                Span::styled(" [ ] Iced ", Style::default().fg(theme::MUTED))
-            },
+            #[cfg(feature = "backend-iced")]
+            Self::backend_radio_span(
+                matches!(self.backend, DisassemblerBackend::Iced),
+                " [●] Iced (x86/x64 Fast) ",
+                " [ ] Iced ",
+            ),
         ]))
         .block(
             Block::default()
@@ -283,80 +306,47 @@ impl AnalyzerConfigModal {
                 )))
                 .title(" 1. Disassembly Engine (Left/Right to switch) "),
         )
-        .render(chunks[0], buf);
+        .render(backend_area, buf);
 
-        // ====================================================
-        // 2. Rules Directory
-        // ====================================================
-        Paragraph::new(Line::from(vec![
-            Span::raw(" > "),
-            if self.rules_input.is_empty() {
-                Span::styled("<embedded capa rules>", Style::default().fg(theme::MUTED))
-            } else {
-                Span::styled(&self.rules_input, Style::default().fg(theme::TEXT))
-            },
-        ]))
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Self::border_color(
-                    self.active_field == ConfigField::RulesPath,
-                )))
-                .title(" 2. Custom Rules Directory (leave blank for embedded) "),
-        )
-        .render(chunks[1], buf);
+        // =======================================
+        // Custom rules input field
+        // =======================================
+        self.render_path_field(
+            ConfigField::RulesPath,
+            " 2. Custom Rules Directory (leave blank for embedded) ",
+            &self.rules_input,
+            "<embedded capa rules>",
+            rules_area,
+            buf,
+        );
 
-        // =====================================================
-        // 3. Signatures Directory
-        // =====================================================
-        Paragraph::new(Line::from(vec![
-            Span::raw(" > "),
-            if self.signatures_input.is_empty() {
-                Span::styled(
-                    "<embedded FLIRT database>",
-                    Style::default().fg(theme::MUTED),
-                )
-            } else {
-                Span::styled(&self.signatures_input, Style::default().fg(theme::TEXT))
-            },
-        ]))
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Self::border_color(
-                    self.active_field == ConfigField::SignaturesPath,
-                )))
-                .title(" 3. Custom FLIRT Sig Directory (leave blank for embedded) "),
-        )
-        .render(chunks[2], buf);
+        // =======================================
+        // Custom flirt sig input field
+        // =======================================
+        self.render_path_field(
+            ConfigField::SignaturesPath,
+            " 3. Custom FLIRT Sig Directory (leave blank for embedded) ",
+            &self.signatures_input,
+            "<embedded FLIRT database>",
+            sigs_area,
+            buf,
+        );
 
-        // ============================================================
-        // 4. Overrides Path
-        // ============================================================
-        Paragraph::new(Line::from(vec![
-            Span::raw(" > "),
-            if self.overrides_input.is_empty() {
-                Span::styled(
-                    "<embedded severity table>",
-                    Style::default().fg(theme::MUTED),
-                )
-            } else {
-                Span::styled(&self.overrides_input, Style::default().fg(theme::TEXT))
-            },
-        ]))
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Self::border_color(
-                    self.active_field == ConfigField::OverridesPath,
-                )))
-                .title(" 4. Severity Overrides TOML (leave blank for embedded) "),
-        )
-        .render(chunks[3], buf);
+        // =======================================
+        // Custom severity overides input field
+        // =======================================
+        self.render_path_field(
+            ConfigField::OverridesPath,
+            " 4. Severity Overrides TOML (leave blank for embedded) ",
+            &self.overrides_input,
+            "<embedded severity table>",
+            overrides_area,
+            buf,
+        );
 
-        // ==============================================
-        // 5. Help Footer
-        // ===============================================
+        // =======================================
+        // footer
+        // =======================================
         Paragraph::new(Line::from(vec![
             Span::styled("[Tab/Up/Down] ", Style::default().fg(theme::ACCENT_DIM)),
             Span::raw("Navigate  "),
@@ -366,14 +356,13 @@ impl AnalyzerConfigModal {
             Span::raw("Cancel"),
         ]))
         .style(Style::default().fg(theme::TEXT_SECONDARY))
-        .render(chunks[4], buf);
+        .render(footer_area, buf);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::KeyModifiers;
 
     #[test]
     fn test_config_modal_navigation_and_cancel() {
@@ -383,24 +372,52 @@ mod tests {
 
         // Tab moves to RulesPath
         let key_tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
-        assert_eq!(modal.handle_key(key_tab), None);
+        assert_eq!(modal.handle_key(key_tab), ConfigOutcome::Active);
         assert_eq!(modal.active_field, ConfigField::RulesPath);
 
         // BackTab moves back to Backend
         let key_backtab = KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE);
-        assert_eq!(modal.handle_key(key_backtab), None);
+        assert_eq!(modal.handle_key(key_backtab), ConfigOutcome::Active);
         assert_eq!(modal.active_field, ConfigField::Backend);
 
         // Ctrl+S cancels modal
         let key_ctrl_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
-        assert_eq!(modal.handle_key(key_ctrl_s), Some(false));
+        assert_eq!(modal.handle_key(key_ctrl_s), ConfigOutcome::Cancelled);
 
         // Esc cancels modal
         let key_esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
-        assert_eq!(modal.handle_key(key_esc), Some(false));
+        assert_eq!(modal.handle_key(key_esc), ConfigOutcome::Cancelled);
 
         // Enter saves modal
         let key_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-        assert_eq!(modal.handle_key(key_enter), Some(true));
+        assert_eq!(modal.handle_key(key_enter), ConfigOutcome::Saved);
+    }
+
+    #[test]
+    fn test_config_modal_ignores_modified_chars_and_supports_cursor() {
+        let config = AnalyzerSessionConfig::default();
+        let mut modal = AnalyzerConfigModal::from_config(&config);
+        modal.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(modal.active_field, ConfigField::RulesPath);
+
+        // Modified shortcuts that resolve to OpenFinder / PageUp / PageDown or Alt+char must not type
+        for (code, mods) in [
+            (KeyCode::Char('f'), KeyModifiers::CONTROL),
+            (KeyCode::Char('u'), KeyModifiers::CONTROL),
+            (KeyCode::Char('d'), KeyModifiers::CONTROL),
+            (KeyCode::Char('x'), KeyModifiers::ALT),
+        ] {
+            assert_eq!(
+                modal.handle_key(KeyEvent::new(code, mods)),
+                ConfigOutcome::Active
+            );
+        }
+        assert_eq!(modal.rules_input.value(), "");
+
+        modal.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        modal.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        modal.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        modal.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+        assert_eq!(modal.rules_input.value(), "abc");
     }
 }

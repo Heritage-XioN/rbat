@@ -8,8 +8,6 @@
 //! - Consistent vim (`h`/`j`/`k`/`l`) and arrow navigation.
 //! - Context-aware action resolution (`Normal`, `TextInput`, `Modal`).
 
-#![allow(dead_code)]
-
 use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -52,7 +50,7 @@ pub enum AppAction {
     PageDown,
     /// Advance to the next tab or focus field (Tab).
     NextTab,
-    /// Return to the previous tab or focus field (BackTab / Shift+Tab).
+    /// Return to the previous tab or focus field (`BackTab` / `Shift+Tab`).
     PrevTab,
     /// Directly switch to a 0-indexed dashboard tab (`1`..=`5`).
     SelectTab(usize),
@@ -82,8 +80,8 @@ impl Keybindings {
         })
     }
 
-    /// Global shortcuts evaluated across all contexts (Ctrl+C).
-    fn common(key: &KeyEvent) -> Option<AppAction> {
+    /// Global shortcuts evaluated across all contexts (`Ctrl+C`).
+    const fn common(key: &KeyEvent) -> Option<AppAction> {
         match (key.code, key.modifiers) {
             (KeyCode::Char('c' | 'C'), m) if m.contains(KeyModifiers::CONTROL) => {
                 Some(AppAction::Quit)
@@ -93,7 +91,7 @@ impl Keybindings {
     }
 
     /// Key resolution for overlay modals and popups.
-    fn modal(key: &KeyEvent) -> AppAction {
+    const fn modal(key: &KeyEvent) -> AppAction {
         match (key.code, key.modifiers) {
             (KeyCode::Esc, _) => AppAction::ClosePopup,
             (KeyCode::Enter, _) => AppAction::Confirm,
@@ -101,11 +99,13 @@ impl Keybindings {
         }
     }
 
-    /// Key resolution for active text editing contexts.
-    fn text_input(key: &KeyEvent) -> AppAction {
+    /// Key resolution for active text editing contexts (also shared by `Normal` mode).
+    const fn text_input(key: &KeyEvent) -> AppAction {
         match (key.code, key.modifiers) {
             (KeyCode::Esc, _) => AppAction::CancelOrBack,
             (KeyCode::Enter, _) => AppAction::Confirm,
+            (KeyCode::Tab, _) => AppAction::NextTab,
+            (KeyCode::BackTab, _) => AppAction::PrevTab,
             (KeyCode::Char('s' | 'S'), m) if m.contains(KeyModifiers::CONTROL) => {
                 AppAction::OpenConfig
             }
@@ -135,38 +135,20 @@ impl Keybindings {
     /// Key resolution for standard navigation mode.
     fn normal(key: &KeyEvent) -> AppAction {
         match (key.code, key.modifiers) {
-            (KeyCode::Esc, _) => AppAction::CancelOrBack,
-            (KeyCode::Enter, _) => AppAction::Confirm,
-            (KeyCode::Char('s' | 'S'), m) if m.contains(KeyModifiers::CONTROL) => {
-                AppAction::OpenConfig
-            }
-            (KeyCode::Char('f' | 'F'), m) if m.contains(KeyModifiers::CONTROL) => {
-                AppAction::OpenFinder
-            }
             (KeyCode::Char('/'), _) => AppAction::TriggerSearch,
             (KeyCode::Char(c @ '1'..='5'), m)
                 if !m.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
-                AppAction::SelectTab((c as usize) - ('1' as usize))
+                AppAction::SelectTab((c as u8 - b'1') as usize)
             }
-            (KeyCode::Tab, _) => AppAction::NextTab,
-            (KeyCode::BackTab, _) => AppAction::PrevTab,
-            (KeyCode::Up, _) => AppAction::NavigateUp,
             (KeyCode::Char('k' | 'K'), m)
                 if !m.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
                 AppAction::NavigateUp
             }
-            (KeyCode::Char('p' | 'P'), m) if m.contains(KeyModifiers::CONTROL) => {
-                AppAction::NavigateUp
-            }
-            (KeyCode::Down, _) => AppAction::NavigateDown,
             (KeyCode::Char('j' | 'J'), m)
                 if !m.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
-                AppAction::NavigateDown
-            }
-            (KeyCode::Char('n' | 'N'), m) if m.contains(KeyModifiers::CONTROL) => {
                 AppAction::NavigateDown
             }
             (KeyCode::Left, _) => AppAction::NavigateLeft,
@@ -181,15 +163,7 @@ impl Keybindings {
             {
                 AppAction::NavigateRight
             }
-            (KeyCode::PageUp, _) => AppAction::PageUp,
-            (KeyCode::Char('u' | 'U' | 'b' | 'B'), m) if m.contains(KeyModifiers::CONTROL) => {
-                AppAction::PageUp
-            }
-            (KeyCode::PageDown, _) => AppAction::PageDown,
-            (KeyCode::Char('d' | 'D'), m) if m.contains(KeyModifiers::CONTROL) => {
-                AppAction::PageDown
-            }
-            _ => AppAction::None,
+            _ => Self::text_input(key),
         }
     }
 }
@@ -434,6 +408,21 @@ mod tests {
         assert_eq!(
             Keybindings::resolve(&alt_z, KeyContext::Modal),
             AppAction::None
+        );
+    }
+
+    #[test]
+    fn test_text_input_tab_focus_navigation() {
+        let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+        let backtab = KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE);
+
+        assert_eq!(
+            Keybindings::resolve(&tab, KeyContext::TextInput),
+            AppAction::NextTab
+        );
+        assert_eq!(
+            Keybindings::resolve(&backtab, KeyContext::TextInput),
+            AppAction::PrevTab
         );
     }
 }
