@@ -1,58 +1,52 @@
 //! # Reusable Modal Popup Widget
 //!
-//! Provides a centered modal overlay that clears underlying content
-//! and displays structured content with RBAT styling.
+//! Provides centered modal overlays that clear underlying content
+//! and render bordered popup frames consistently.
 
 use ratatui::{
     buffer::Buffer,
     layout::{Constraint, Flex, Layout, Rect},
-    widgets::{Clear, Widget},
+    widgets::{Block, Clear, Widget},
 };
 
-/// Helper to compute a centered rectangle within `r` of given percentage dimensions.
-pub fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
-    let vertical_layout = Layout::vertical([
-        Constraint::Percentage((100 - percent_y) / 2),
-        Constraint::Percentage(percent_y),
-        Constraint::Percentage((100 - percent_y) / 2),
-    ])
-    .flex(Flex::Center)
-    .split(r);
-
-    let horizontal_layout = Layout::horizontal([
-        Constraint::Percentage((100 - percent_x) / 2),
-        Constraint::Percentage(percent_x),
-        Constraint::Percentage((100 - percent_x) / 2),
-    ])
-    .flex(Flex::Center)
-    .split(vertical_layout[1]);
-
-    horizontal_layout[1]
+fn centered_constraints(x: Constraint, y: Constraint, area: Rect) -> Rect {
+    let [vertical] = Layout::vertical([y]).flex(Flex::Center).areas(area);
+    let [horizontal] = Layout::horizontal([x]).flex(Flex::Center).areas(vertical);
+    horizontal
 }
 
-/// Helper to compute a centered rectangle with fixed width and height (or clamped to available area).
+/// Computes a centered rectangle within `r` of given percentage dimensions (clamped to `100`).
+pub fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
+    centered_constraints(
+        Constraint::Percentage(percent_x.min(100)),
+        Constraint::Percentage(percent_y.min(100)),
+        r,
+    )
+}
+
+/// Computes a centered rectangle with fixed width and height, clamped to available area.
 pub fn centered_rect_fixed(width: u16, height: u16, r: Rect) -> Rect {
     let w = width.min(r.width.saturating_sub(4));
     let h = height.min(r.height.saturating_sub(2));
-
-    let vertical_layout = Layout::vertical([
-        Constraint::Length((r.height.saturating_sub(h)) / 2),
-        Constraint::Length(h),
-        Constraint::Min(0),
-    ])
-    .split(r);
-
-    let horizontal_layout = Layout::horizontal([
-        Constraint::Length((r.width.saturating_sub(w)) / 2),
-        Constraint::Length(w),
-        Constraint::Min(0),
-    ])
-    .split(vertical_layout[1]);
-
-    horizontal_layout[1]
+    centered_constraints(Constraint::Length(w), Constraint::Length(h), r)
 }
 
 /// Clears the area behind the popup to prevent text bleed.
 pub fn clear_area(area: Rect, buf: &mut Buffer) {
     Clear.render(area, buf);
+}
+
+/// Computes a centered fixed popup rect, clears it, renders `block`, and returns its inner `Rect`.
+pub fn render_popup_frame(
+    width: u16,
+    height: u16,
+    area: Rect,
+    buf: &mut Buffer,
+    block: Block<'_>,
+) -> Rect {
+    let popup_area = centered_rect_fixed(width, height, area);
+    clear_area(popup_area, buf);
+    let inner = block.inner(popup_area);
+    block.render(popup_area, buf);
+    inner
 }
