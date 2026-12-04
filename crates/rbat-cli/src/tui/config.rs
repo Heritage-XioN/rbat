@@ -1,20 +1,19 @@
 //! # Analyzer Session Configuration & Settings Modal
 //!
-//! Provides session-persistent configuration for the AnalyzerBuilder, including
+//! Provides session-persistent configuration for the `AnalyzerBuilder`, including
 //! disassembler backend selection, custom rules directory, FLIRT signatures directory,
 //! and severity override tables.
 
 use crate::tui::{
     keybindings::{AppAction, KeyContext, Keybindings},
     theme,
-    widgets::popup,
+    widgets::{popup, text_input},
 };
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     buffer::Buffer,
     layout::{Constraint, Layout, Rect},
-    style::Color,
-    style::{Modifier, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph, Widget},
 };
