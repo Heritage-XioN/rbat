@@ -181,6 +181,8 @@ impl AnalyzerConfigModal {
         }
     }
 
+    // =================== LAYOUT SETUP ====================================
+
     fn setup_layout(area: Rect, buf: &mut Buffer) -> [Rect; 5] {
         let inner = popup::render_popup_frame(
             66,
@@ -209,6 +211,8 @@ impl AnalyzerConfigModal {
         .areas(inner)
     }
 
+    // ====================== HELPERS ===================================
+
     const fn border_color(is_focused: bool) -> Color {
         if is_focused {
             theme::ACCENT
@@ -233,6 +237,8 @@ impl AnalyzerConfigModal {
             Span::styled(idle_label, Style::default().fg(theme::MUTED))
         }
     }
+
+    // ================= RENDER METHODS ===========================
 
     fn render_path_field(
         &self,

@@ -64,10 +64,14 @@ impl ProgressScreen {
         self.spinner_tick = self.spinner_tick.wrapping_add(1);
     }
 
+    // ====================== HELPERS ===================================
+
     const fn spinner_char(&self) -> &'static str {
         const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
         SPINNER[self.spinner_tick % SPINNER.len()]
     }
+
+    // =================== LAYOUT SETUP ====================================
 
     fn setup_layout(area: Rect) -> [Rect; 3] {
         Layout::vertical([
@@ -77,6 +81,8 @@ impl ProgressScreen {
         ])
         .areas(area)
     }
+
+    // ================= RENDER METHODS ===========================
 
     /// Renders the progress screen.
     pub fn render(&self, area: Rect, buf: &mut Buffer) {

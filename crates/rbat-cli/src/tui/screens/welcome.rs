@@ -140,6 +140,8 @@ impl WelcomeScreen {
         }
     }
 
+    // =================== LAYOUT SETUP ====================================
+
     fn setup_layout(area: Rect) -> [Rect; 9] {
         Layout::vertical([
             Constraint::Length(2), // top padding
@@ -149,11 +151,13 @@ impl WelcomeScreen {
             Constraint::Length(3), // input row
             Constraint::Length(1), // tags row
             Constraint::Length(2), // error row
-            Constraint::Min(2),    // lower agp
+            Constraint::Min(2),    // lower gap
             Constraint::Length(1), // footer area
         ])
         .areas(area)
     }
+
+    // ================= RENDER METHODS ===========================
 
     /// Renders the Welcome screen components.
     pub fn render(&mut self, area: Rect, buf: &mut Buffer, session_config: &AnalyzerSessionConfig) {
@@ -231,6 +235,8 @@ impl WelcomeScreen {
         }
     }
 
+    // ====================== HELPERS ===================================
+
     fn input_border_color(&self) -> Color {
         if self.error_message.is_some() {
             theme::DANGER
@@ -264,6 +270,8 @@ impl WelcomeScreen {
             height: row.height,
         }
     }
+
+    // ================= RENDER METHODS ===========================
 
     fn render_subtitle(area: Rect, buf: &mut Buffer) {
         Paragraph::new(Line::from(vec![
@@ -406,9 +414,10 @@ mod tests {
         let file_path = temp.path().join("sample.bin");
         File::create(&file_path).unwrap();
 
-        let mut screen = WelcomeScreen::default();
-
-        screen.input = Input::new(file_path.to_string_lossy().into_owned());
+        let mut screen = WelcomeScreen {
+            input: Input::new(file_path.to_string_lossy().into_owned()),
+            ..WelcomeScreen::default()
+        };
         assert_eq!(screen.resolve_path().unwrap(), file_path);
         assert!(screen.input_valid);
 
@@ -425,9 +434,10 @@ mod tests {
         File::create(&file_path).unwrap();
         let raw_path = file_path.to_string_lossy();
 
-        let mut screen = WelcomeScreen::default();
-
-        screen.input = Input::new(format!("  \"{raw_path}\"  "));
+        let mut screen = WelcomeScreen {
+            input: Input::new(format!("  \"{raw_path}\"  ")),
+            ..WelcomeScreen::default()
+        };
         assert!(
             screen.resolve_path().is_ok(),
             "Failed to resolve double-quoted path"
@@ -450,9 +460,10 @@ mod tests {
     #[test]
     fn test_resolve_path_directory_and_nonexistent() {
         let temp = tempfile::tempdir().unwrap();
-        let mut screen = WelcomeScreen::default();
-
-        screen.input = Input::new(temp.path().to_string_lossy().into_owned());
+        let mut screen = WelcomeScreen {
+            input: Input::new(temp.path().to_string_lossy().into_owned()),
+            ..WelcomeScreen::default()
+        };
         let dir_res = screen.resolve_path();
         assert!(dir_res.is_err());
         assert!(dir_res.unwrap_err().contains("directory"));

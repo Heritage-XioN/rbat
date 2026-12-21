@@ -6,6 +6,10 @@
 use crate::tui::{
     keybindings::{AppAction, KeyContext, Keybindings},
     theme,
+    widgets::{
+        card_block,
+        nav::{self, NavDirection},
+    },
 };
 use crossterm::event::KeyEvent;
 use ratatui::{
@@ -13,7 +17,7 @@ use ratatui::{
     layout::{Alignment, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, ListState, Paragraph, StatefulWidget, Widget},
+    widgets::{Block, List, ListItem, ListState, Paragraph, StatefulWidget, Widget},
 };
 use rbat::prelude::*;
 
@@ -23,38 +27,16 @@ pub struct AdviceTab {
 }
 
 impl AdviceTab {
-    pub fn new() -> Self {
-        let mut list_state = ListState::default();
-        list_state.select(Some(0));
-        Self { list_state }
+    pub fn sync_selection(&mut self, total_recs: usize) {
+        self.list_state.select((total_recs > 0).then_some(0));
     }
 
     pub fn next(&mut self, total_recs: usize) {
-        let i = match self.list_state.selected() {
-            Some(i) => {
-                if i >= total_recs.saturating_sub(1) {
-                    0
-                } else {
-                    i + 1
-                }
-            }
-            None => 0,
-        };
-        self.list_state.select(Some(i));
+        nav::step_list(&mut self.list_state, total_recs, NavDirection::Next);
     }
 
     pub fn previous(&mut self, total_recs: usize) {
-        let i = match self.list_state.selected() {
-            Some(i) => {
-                if i == 0 {
-                    total_recs.saturating_sub(1)
-                } else {
-                    i - 1
-                }
-            }
-            None => 0,
-        };
-        self.list_state.select(Some(i));
+        nav::step_list(&mut self.list_state, total_recs, NavDirection::Prev);
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, total_recs: usize) -> bool {
@@ -71,25 +53,20 @@ impl AdviceTab {
         }
     }
 
-    pub fn render(&mut self, assessment: &RiskAssessment, area: Rect, buf: &mut Buffer) {
-        let recs = &assessment.recommendations;
-        // ==============================================================
-        // Empty state
-        // ============================================================
-        if recs.is_empty() {
-            let block = Block::new()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(theme::BORDER))
-                .title(Line::from(vec![
-                    Span::styled(" ◆ ", Style::default().fg(theme::ACCENT)),
-                    Span::styled(
-                        "ACTIONABLE RECOMMENDATIONS ",
-                        Style::default()
-                            .fg(theme::SUCCESS_LIGHT)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                ]));
+    // ====================== HELPERS ===================================
 
+    fn recommendations_block() -> Block<'static> {
+        card_block("ACTIONABLE RECOMMENDATIONS", theme::SUCCESS_LIGHT)
+    }
+
+    // ================= RENDER METHODS ===========================
+
+    pub fn render(&mut self, assessment: &RiskAssessment, area: Rect, buf: &mut Buffer) {
+        // =======================================
+        // Empty state
+        // =====================================
+        let recs = &assessment.recommendations;
+        if recs.is_empty() {
             Paragraph::new(Line::from(Span::styled(
                 "✓ No actionable recommendations — binary appears clean",
                 Style::default()
@@ -97,15 +74,14 @@ impl AdviceTab {
                     .add_modifier(Modifier::ITALIC),
             )))
             .alignment(Alignment::Center)
-            .block(block)
+            .block(Self::recommendations_block())
             .render(area, buf);
-
             return;
         }
 
-        // =====================================================
-        // with data
-        // =====================================================
+        // ===============================================
+        // With data
+        // ==============================================
         StatefulWidget::render(
             List::new(recs.iter().enumerate().map(|(i, text)| {
                 ListItem::new(Line::from(vec![
@@ -120,26 +96,14 @@ impl AdviceTab {
                 ]))
             }))
             .block(
-                Block::new()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(theme::BORDER))
-                    .title(Line::from(vec![
-                        Span::styled(" ◆ ", Style::default().fg(theme::ACCENT)),
-                        Span::styled(
-                            "ACTIONABLE RECOMMENDATIONS ",
-                            Style::default()
-                                .fg(theme::SUCCESS_LIGHT)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                    ]))
-                    .title_bottom(Line::from(Span::styled(
-                        format!(
-                            " ↑/↓ j/k Navigate | {}/{} ",
-                            self.list_state.selected().map_or(0, |i| i + 1),
-                            recs.len()
-                        ),
-                        Style::default().fg(theme::MUTED),
-                    ))),
+                Self::recommendations_block().title_bottom(Line::from(Span::styled(
+                    format!(
+                        " ↑/↓ j/k Navigate | {}/{} ",
+                        self.list_state.selected().map_or(0, |i| i + 1),
+                        recs.len()
+                    ),
+                    Style::default().fg(theme::MUTED),
+                ))),
             )
             .highlight_style(
                 Style::default()
@@ -161,8 +125,8 @@ mod tests {
 
     #[test]
     fn test_advice_navigation() {
-        let mut tab = AdviceTab::new();
-        assert_eq!(tab.list_state.selected(), Some(0));
+        let mut tab = AdviceTab::default();
+        assert_eq!(tab.list_state.selected(), None);
 
         let key_down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
         assert!(tab.handle_key(key_down, 5));
@@ -171,5 +135,9 @@ mod tests {
         let key_k = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE);
         assert!(tab.handle_key(key_k, 5));
         assert_eq!(tab.list_state.selected(), Some(0));
+
+        // Empty list clears selection to None
+        assert!(tab.handle_key(key_down, 0));
+        assert_eq!(tab.list_state.selected(), None);
     }
 }
