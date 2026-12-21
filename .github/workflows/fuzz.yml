@@ -27,38 +27,96 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # event_name keeps a push from cancelling the nightly run
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
+  # Seconds per target: 10 minutes nightly, 30s otherwise
+  FUZZ_SECONDS: ${{ github.event_name == 'schedule' && '600' || '30' }}
 
 jobs:
   fuzz-smoke:
-    name: Smoke Fuzzing (cargo-fuzz)
+    name: Fuzz ${{ matrix.target }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: fuzz_rules
+            dict: rules.dict
+          - target: fuzz_flirt
+            dict: sig.dict
+          - target: fuzz_cfg
+            dict: binary.dict
+          - target: fuzz_analyze
+            dict: binary.dict
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+
       - name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y libcapstone-dev libyara-dev pkg-config
+
       - name: Install Rust Nightly
         uses: dtolnay/rust-toolchain@nightly
-      - name: Install cargo-fuzz
-        run: cargo install cargo-fuzz
+
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
-      - name: Type-Check Fuzz Targets
-        run: cargo +nightly fuzz check
+        with:
+          key: ${{ matrix.target }}
+          workspaces: |
+            . -> target
+            fuzz -> target
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      - name: Type-Check Fuzz Target
+        run: cargo +nightly fuzz check ${{ matrix.target }}
+
+      - name: Restore Fuzz Corpus
+        uses: actions/cache/restore@v4
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            fuzz-corpus-${{ matrix.target }}-
+
       - name: Seed Fuzz Corpora
         run: bash scripts/generate_fuzz_corpus.sh
-      - name: Smoke Run Fuzz Targets
-        run: |
-          # Run each target for 30s with token dictionaries
-          cargo +nightly fuzz run fuzz_rules -- -dict=fuzz/dictionaries/rules.dict -max_total_time=30
-          cargo +nightly fuzz run fuzz_flirt -- -dict=fuzz/dictionaries/sig.dict -max_total_time=30
-          cargo +nightly fuzz run fuzz_cfg -- -dict=fuzz/dictionaries/binary.dict -max_total_time=30
-          cargo +nightly fuzz run fuzz_analyze -- -dict=fuzz/dictionaries/binary.dict -max_total_time=30
+
+      - name: Run Fuzz Target
+        run: >
+          cargo +nightly fuzz run ${{ matrix.target }} --
+          -dict=fuzz/dictionaries/${{ matrix.dict }}
+          -max_total_time=$FUZZ_SECONDS
+
+      - name: Upload Crash Artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashes-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: fuzz/artifacts/${{ matrix.target }}/
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Save Fuzz Corpus
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+      
+      # - name: Upload Corpus
+      #   if: always()
+      #   uses: actions/upload-artifact@v4
+      #   with:
+      #     name: fuzz-corpus-${{ matrix.target }}-${{ github.run_attempt }}
+      #     path: fuzz/corpus/${{ matrix.target }}/
+      #     if-no-files-found: ignore
+      #     retention-days: 7
