@@ -68,13 +68,13 @@
 //!     ..Default::default()
 //! };
 //!
-//! let assessment = RiskAssessment::calculate_risk(&[&rule], &classifier);
+//! let assessment = RiskAssessment::calculate_risk_from_meta(&[&rule], &classifier);
 //! assert!(assessment.score <= 100);
 //! assert!(matches!(assessment.severity.as_str(), "Safe" | "Suspicious" | "Malicious"));
 //! ```
 
 use crate::core::{
-    eval::{RuleMeta, StringOrVec},
+    eval::{MatchContext, RuleMatch, RuleMeta, StringOrVec},
     scoring::classifier::{SeverityClass, SeverityClassifier},
 };
 use ahash::{AHashMap, AHashSet};
@@ -128,7 +128,7 @@ impl RiskAssessment {
     ///
     /// # Parameters
     ///
-    /// - `matched_rules`: Slice of references to [`RuleMeta`] for rules that triggered during analysis.
+    /// - `matched_rules`: Slice of [`RuleMatch`] instances for rules that triggered during analysis.
     /// - `classifier`: Reference to the [`SeverityClassifier`] used for severity determination.
     ///
     /// # Returns
@@ -140,7 +140,7 @@ impl RiskAssessment {
     ///
     /// ```rust
     /// use rbat::core::{
-    ///   eval::RuleMeta,
+    ///   eval::{RuleMatch, RuleMeta},
     ///   scoring::{risk::RiskAssessment, classifier::SeverityClassifier},
     /// };
     ///
@@ -151,13 +151,14 @@ impl RiskAssessment {
     ///     severity: Some("high".to_string()),
     ///     ..Default::default()
     /// };
+    /// let rule_match = RuleMatch::from(&rule);
     ///
-    /// let assessment = RiskAssessment::calculate_risk(&[&rule], &classifier);
+    /// let assessment = RiskAssessment::calculate_risk(&[rule_match], &classifier);
     /// assert_eq!(assessment.score, 25);
     /// assert_eq!(assessment.severity, "Suspicious");
     /// assert_eq!(assessment.finding_counts.high, 1);
     /// ```
-    pub fn calculate_risk(matched_rules: &[&RuleMeta], classifier: &SeverityClassifier) -> Self {
+    pub fn calculate_risk(matched_rules: &[RuleMatch], classifier: &SeverityClassifier) -> Self {
         let mut findings: Vec<Finding> = Vec::with_capacity(matched_rules.len());
         let mut counts = FindingCounts::default();
         // Noisy-OR survival product: Π(1 − pᵢ) over weighted indicators.
@@ -165,7 +166,8 @@ impl RiskAssessment {
         // Per-tactic Noisy-OR survival products powering the dimensional breakdown.
         let mut category_survivals: AHashMap<String, f64> = AHashMap::new();
 
-        for rule in matched_rules {
+        for rule_match in matched_rules {
+            let rule = rule_match.meta;
             let severity_class = classifier.classify(rule);
             let description = rule.description.as_deref().unwrap_or("");
             let attack_ids = Self::extract_bracketed_ids(rule.mitre_attack.as_ref());
@@ -201,6 +203,7 @@ impl RiskAssessment {
                 mbc_ids,
                 category,
                 namespace: rule.namespace.clone(),
+                match_context: rule_match.match_context.clone(),
             });
         }
 
@@ -235,6 +238,52 @@ impl RiskAssessment {
             category_breakdown,
             finding_counts: counts,
         }
+    }
+
+    /// Aggregates a slice of matched [`RuleMeta`] references into a unified [`RiskAssessment`].
+    ///
+    /// Wraps each [`RuleMeta`] reference in a synthetic [`RuleMatch`] instance with empty
+    /// match contexts and delegates risk calculation to [`RiskAssessment::calculate_risk`].
+    /// Useful for risk scoring when virtual address triage details are not required.
+    ///
+    /// # Parameters
+    ///
+    /// - `matched_rules`: Slice of [`RuleMeta`] references for rules that triggered during analysis.
+    /// - `classifier`: Reference to the [`SeverityClassifier`] used for severity determination.
+    ///
+    /// # Returns
+    ///
+    /// A fully populated [`RiskAssessment`] with findings sorted by descending severity,
+    /// granular finding counts, dimensional category breakdown, and operational recommendations.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use rbat::core::{
+    ///   eval::RuleMeta,
+    ///   scoring::{risk::RiskAssessment, classifier::SeverityClassifier},
+    /// };
+    ///
+    /// let classifier = SeverityClassifier::embedded();
+    /// let rule = RuleMeta {
+    ///     name: "create thread in remote process".to_string(),
+    ///     namespace: Some("injection/remote-thread".to_string()),
+    ///     severity: Some("high".to_string()),
+    ///     ..Default::default()
+    /// };
+    ///
+    /// let assessment = RiskAssessment::calculate_risk_from_meta(&[&rule], &classifier);
+    /// assert_eq!(assessment.score, 25);
+    /// assert_eq!(assessment.severity, "Suspicious");
+    /// assert_eq!(assessment.finding_counts.high, 1);
+    /// ```
+    #[inline]
+    pub fn calculate_risk_from_meta(
+        matched_rules: &[&RuleMeta],
+        classifier: &SeverityClassifier,
+    ) -> Self {
+        let matches: Vec<RuleMatch> = matched_rules.iter().map(|&m| RuleMatch::from(m)).collect();
+        Self::calculate_risk(&matches, classifier)
     }
 
     /// Maps an aggregated score to its qualitative verdict band.
@@ -324,7 +373,7 @@ impl RiskAssessment {
 /// };
 /// assert_eq!(finding.severity_class, SeverityClass::High);
 /// ```
-#[derive(Serialize, Deserialize, Debug, Default, Clone)]
+#[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq)]
 pub struct Finding {
     /// The shorthand description or type of the finding.
     pub indicator: String,
@@ -345,6 +394,103 @@ pub struct Finding {
     /// Source rule namespace path (e.g. `"communication/c2/shell"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
+    /// Discovered virtual addresses and triage details where conditions matched.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub match_context: Vec<MatchContext>,
+}
+
+impl Finding {
+    /// Returns true if this finding has at least one virtual memory match address.
+    ///
+    /// # Returns
+    ///
+    /// `true` if `self.match_context` contains one or more elements; otherwise `false`.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use rbat::core::{
+    ///     eval::MatchContext,
+    ///     scoring::{classifier::SeverityClass, risk::Finding},
+    /// };
+    ///
+    /// let mut finding = Finding {
+    ///     indicator: "test rule".to_string(),
+    ///     description: String::new(),
+    ///     severity_class: SeverityClass::Medium,
+    ///     attack_ids: Vec::new(),
+    ///     mbc_ids: Vec::new(),
+    ///     category: None,
+    ///     namespace: None,
+    ///     match_context: Vec::new(),
+    /// };
+    /// assert!(!finding.has_match_context());
+    ///
+    /// finding.match_context.push(MatchContext::file(0x401000));
+    /// assert!(finding.has_match_context());
+    /// ```
+    #[inline]
+    pub fn has_match_context(&self) -> bool {
+        !self.match_context.is_empty()
+    }
+
+    /// Formats the primary match context (first non-zero VA) for display in tabular reports.
+    ///
+    /// Searches `self.match_context` for the first entry with a non-zero address. If found,
+    /// formats the address as `"0x... (mnemonic)"` if an assembly mnemonic is present, or
+    /// `"0x..."` otherwise.
+    ///
+    /// # Returns
+    ///
+    /// `Some(String)` containing the formatted primary address and optional mnemonic,
+    /// or `None` if no non-zero address match context is recorded.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use rbat::core::{
+    ///     cfg::InstructionClass,
+    ///     disassembler::InstructionInfo,
+    ///     eval::MatchContext,
+    ///     scoring::{classifier::SeverityClass, risk::Finding},
+    /// };
+    ///
+    /// let insn = InstructionInfo::new(
+    ///     0x401050,
+    ///     "call",
+    ///     "0x401055",
+    ///     InstructionClass::Call,
+    ///     None,
+    /// );
+    ///
+    /// let finding = Finding {
+    ///     indicator: "call target".to_string(),
+    ///     description: String::new(),
+    ///     severity_class: SeverityClass::Low,
+    ///     attack_ids: Vec::new(),
+    ///     mbc_ids: Vec::new(),
+    ///     category: None,
+    ///     namespace: None,
+    ///     match_context: vec![MatchContext::instruction(&insn)],
+    /// };
+    ///
+    /// assert_eq!(
+    ///     finding.primary_addr_formatted().as_deref(),
+    ///     Some("0x00401050 (call)")
+    /// );
+    /// ```
+    pub fn primary_addr_formatted(&self) -> Option<String> {
+        self.match_context
+            .iter()
+            .find(|ctx| ctx.address != 0)
+            .map(|ctx| {
+                if let Some(mnem) = &ctx.mnemonic {
+                    format!("{} ({})", ctx.address_hex, mnem)
+                } else {
+                    ctx.address_hex.to_string()
+                }
+            })
+    }
 }
 
 /// Saturated sub-score measuring threat concentration within a specific MITRE ATT&CK tactic category.
@@ -463,7 +609,8 @@ mod tests {
             "critical",
         );
 
-        let assessment = RiskAssessment::calculate_risk(&[&r1], &SeverityClassifier::embedded());
+        let assessment =
+            RiskAssessment::calculate_risk_from_meta(&[&r1], &SeverityClassifier::embedded());
         assert_eq!(assessment.score, 40);
         assert_eq!(assessment.severity, "Suspicious");
         assert_eq!(
@@ -495,7 +642,7 @@ mod tests {
             ..Default::default()
         };
 
-        let assessment = RiskAssessment::calculate_risk(
+        let assessment = RiskAssessment::calculate_risk_from_meta(
             &[&file_op, &compiler_artifact],
             &SeverityClassifier::embedded(),
         );
@@ -519,7 +666,8 @@ mod tests {
         .collect();
 
         let refs: Vec<&RuleMeta> = highs.iter().collect();
-        let assessment = RiskAssessment::calculate_risk(&refs, &SeverityClassifier::embedded());
+        let assessment =
+            RiskAssessment::calculate_risk_from_meta(&refs, &SeverityClassifier::embedded());
         assert_eq!(assessment.score, 44);
         assert_eq!(assessment.severity, "Suspicious");
 
@@ -539,7 +687,7 @@ mod tests {
         .collect();
         let combined: Vec<&RuleMeta> = highs.iter().chain(mediums.iter()).collect();
         let combined_assessment =
-            RiskAssessment::calculate_risk(&combined, &SeverityClassifier::embedded());
+            RiskAssessment::calculate_risk_from_meta(&combined, &SeverityClassifier::embedded());
         assert_eq!(combined_assessment.score, 56);
         assert_eq!(combined_assessment.severity, "Malicious");
     }
@@ -568,7 +716,8 @@ mod tests {
             .collect();
         let refs: Vec<&RuleMeta> = rules.iter().collect();
 
-        let assessment = RiskAssessment::calculate_risk(&refs, &SeverityClassifier::embedded());
+        let assessment =
+            RiskAssessment::calculate_risk_from_meta(&refs, &SeverityClassifier::embedded());
         assert_eq!(assessment.score, 2);
         assert_eq!(assessment.severity, "Safe");
     }
@@ -627,7 +776,8 @@ mod tests {
             .collect();
         let refs: Vec<&RuleMeta> = rules.iter().collect();
 
-        let assessment = RiskAssessment::calculate_risk(&refs, &SeverityClassifier::embedded());
+        let assessment =
+            RiskAssessment::calculate_risk_from_meta(&refs, &SeverityClassifier::embedded());
         assert_eq!(assessment.score, 29);
         assert_eq!(assessment.severity, "Suspicious");
         assert_eq!(assessment.finding_counts.high, 1);
@@ -651,8 +801,10 @@ mod tests {
             "high",
         );
 
-        let a = RiskAssessment::calculate_risk(&[&single], &SeverityClassifier::embedded());
-        let b = RiskAssessment::calculate_risk(&[&multi], &SeverityClassifier::embedded());
+        let a =
+            RiskAssessment::calculate_risk_from_meta(&[&single], &SeverityClassifier::embedded());
+        let b =
+            RiskAssessment::calculate_risk_from_meta(&[&multi], &SeverityClassifier::embedded());
         assert_eq!(a.score, b.score);
         assert_eq!(a.score, 25);
         assert_eq!(b.findings[0].category.as_deref(), Some("execution"));
@@ -666,7 +818,8 @@ mod tests {
             ..Default::default()
         };
 
-        let assessment = RiskAssessment::calculate_risk(&[&bare], &SeverityClassifier::embedded());
+        let assessment =
+            RiskAssessment::calculate_risk_from_meta(&[&bare], &SeverityClassifier::embedded());
         assert_eq!(assessment.score, 2);
         assert_eq!(assessment.findings[0].severity_class, SeverityClass::Low);
         assert!(assessment.findings[0].category.is_none());
@@ -682,7 +835,7 @@ mod tests {
             ..Default::default()
         };
 
-        let assessment = RiskAssessment::calculate_risk(
+        let assessment = RiskAssessment::calculate_risk_from_meta(
             &[&low, &capability, &high],
             &SeverityClassifier::embedded(),
         );
@@ -717,7 +870,8 @@ mod tests {
             .collect();
         let refs: Vec<&RuleMeta> = rules.iter().collect();
 
-        let assessment = RiskAssessment::calculate_risk(&refs, &SeverityClassifier::embedded());
+        let assessment =
+            RiskAssessment::calculate_risk_from_meta(&refs, &SeverityClassifier::embedded());
         assert_eq!(assessment.category_breakdown.len(), 1);
         let entry = &assessment.category_breakdown[0];
         assert_eq!(entry.category, "defense_evasion");
@@ -737,9 +891,41 @@ mod tests {
             .collect();
         let refs: Vec<&RuleMeta> = rules.iter().collect();
 
-        let assessment = RiskAssessment::calculate_risk(&refs, &SeverityClassifier::embedded());
+        let assessment =
+            RiskAssessment::calculate_risk_from_meta(&refs, &SeverityClassifier::embedded());
         assert_eq!(assessment.score, 100);
         assert_eq!(assessment.severity, "Malicious");
+    }
+
+    #[test]
+    fn test_finding_with_match_context() {
+        let meta = RuleMeta {
+            name: "process injection".to_string(),
+            severity: Some("high".to_string()),
+            ..Default::default()
+        };
+        let ctx = MatchContext {
+            address: 0x00401050,
+            address_hex: "0x00401050".into(),
+            scope: crate::core::eval::RuleScope::Instruction,
+            mnemonic: Some("call".into()),
+            op_str: Some("VirtualAllocEx".into()),
+            api_resolution: Some("VirtualAllocEx".into()),
+            function_name: Some("sub_401000".into()),
+        };
+        let rm = RuleMatch {
+            meta: &meta,
+            match_context: vec![ctx],
+        };
+        let assessment = RiskAssessment::calculate_risk(&[rm], &SeverityClassifier::embedded());
+        assert_eq!(assessment.findings.len(), 1);
+        let f = &assessment.findings[0];
+        assert!(f.has_match_context());
+        assert_eq!(f.match_context[0].address, 0x00401050);
+        assert_eq!(
+            f.primary_addr_formatted().as_deref(),
+            Some("0x00401050 (call)")
+        );
     }
 
     #[test]
