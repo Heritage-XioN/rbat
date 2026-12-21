@@ -159,7 +159,9 @@ pub fn generate_pdf_report(
                 category: "Packer/Protector".to_string(),
                 details: format!(
                     "{} matched in section {} at 0x{:X}",
-                    rule, m.section, m.offset
+                    rule,
+                    m.section(),
+                    m.offset()
                 ),
             });
         }
@@ -172,8 +174,8 @@ pub fn generate_pdf_report(
                 details: format!(
                     "Rule {} matched '{}' in {}",
                     rule,
-                    m.data.chars().take(30).collect::<String>(),
-                    m.section
+                    m.data().chars().take(30).collect::<String>(),
+                    m.section()
                 ),
             });
         }
