@@ -3177,6 +3177,7 @@ dependencies = [
  "indicatif",
  "lightningcss",
  "nucleo-matcher",
+ "object 0.39.1",
  "predicates",
  "ratatui",
  "rbat",

@@ -443,8 +443,10 @@ mod tests {
 
     #[test]
     fn test_security_popup_close_with_esc() {
-        let mut tab = SecurityTab::default();
-        tab.show_detail_popup = true;
+        let mut tab = SecurityTab {
+            show_detail_popup: true,
+            ..Default::default()
+        };
 
         let key_esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
         assert!(tab.handle_key(key_esc, 2, 3));

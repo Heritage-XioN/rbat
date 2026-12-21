@@ -11,7 +11,7 @@ use crate::tui::{
     keybindings::{AppAction, KeyContext, Keybindings},
     theme,
     widgets::{
-        file_finder::fuzzy_match_indices_with,
+        file_finder::FuzzyFinderModal,
         nav::{self, NavDirection},
         popup, text_input,
     },
@@ -150,7 +150,7 @@ impl CfgTab {
 
     /// Filters functions matching the search query using cached labels and matcher buffers.
     pub fn filter_functions(&mut self) {
-        self.filtered_function_indices = fuzzy_match_indices_with(
+        self.filtered_function_indices = FuzzyFinderModal::fuzzy_match_indices_with(
             &mut self.matcher,
             self.search_query.value(),
             &self.function_labels,

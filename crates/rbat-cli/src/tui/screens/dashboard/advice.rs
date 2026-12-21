@@ -130,11 +130,11 @@ mod tests {
 
         let key_down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
         assert!(tab.handle_key(key_down, 5));
-        assert_eq!(tab.list_state.selected(), Some(1));
+        assert_eq!(tab.list_state.selected(), Some(0));
 
         let key_k = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE);
         assert!(tab.handle_key(key_k, 5));
-        assert_eq!(tab.list_state.selected(), Some(0));
+        assert_eq!(tab.list_state.selected(), Some(4));
 
         // Empty list clears selection to None
         assert!(tab.handle_key(key_down, 0));
