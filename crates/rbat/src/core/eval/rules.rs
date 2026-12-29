@@ -18,12 +18,16 @@
 //!    the accumulating set of satisfied rules until a fixpoint is reached.
 
 use super::{
-    Candidates, CapaCharacteristic, RuleScope, StringOrVec, rules_condition::RuleCondition,
+    Candidates, CapaCharacteristic, MatchContext, RuleMatch, RuleScope, StringOrVec,
+    rules_condition::RuleCondition,
 };
-use crate::core::{
-    features::FeatureSet,
-    needle::NeedleIndex,
-    types::result::{RbatError, RbatResult},
+use crate::{
+    core::{
+        features::FeatureSet,
+        needle::NeedleIndex,
+        types::result::{RbatError, RbatResult},
+    },
+    for_each_candidate,
 };
 use ahash::{AHashMap, AHashSet};
 use rayon::prelude::*;
@@ -65,6 +69,9 @@ pub struct Rule {
 }
 
 impl Rule {
+    /// Maximum number of match context entries collected per rule to prevent unbounded memory growth.
+    pub const MAX_MATCH_CONTEXT_PER_RULE: usize = 64;
+
     /// Parses a rule from raw bytes, supporting both YAML and JSON Capa rule definitions.
     ///
     /// The parser attempts YAML deserialization first, falling back to JSON. Upon successful
@@ -163,7 +170,8 @@ impl Rule {
     ///
     /// # Returns
     ///
-    /// `true` if all top-level conditions in this rule are satisfied; otherwise `false`.
+    /// `Some(Vec<MatchContext>)` containing deduplicated triage contexts if all top-level
+    /// conditions in this rule are satisfied; otherwise `None`.
     ///
     /// # Examples
     ///
@@ -190,7 +198,7 @@ impl Rule {
     /// let needle = NeedleIndex::new(&rules);
     /// let matched_rules = AHashSet::new();
     ///
-    /// assert!(!rule.matches(&features, &needle, &matched_rules));
+    /// assert!(rule.matches(&features, &needle, &matched_rules).is_none());
     /// ```
     ///
     /// [`features`]: FeatureSet
@@ -201,23 +209,26 @@ impl Rule {
         features: &FeatureSet,
         needle: &NeedleIndex,
         matched_rules: &AHashSet<&str>,
-    ) -> bool {
+    ) -> Option<Vec<MatchContext>> {
         if !self
             .rule
             .features
             .iter()
             .all(|c| c.is_present(needle, features, matched_rules))
         {
-            return false;
+            return None;
         }
 
-        match self.static_scope() {
-            RuleScope::Unsupported => false,
-            RuleScope::File => self
-                .rule
-                .features
-                .iter()
-                .all(|c| c.matches_file_scope(features, needle, matched_rules)),
+        let mut contexts = match self.static_scope() {
+            RuleScope::Unsupported => return None,
+            RuleScope::File => {
+                let mut ctxs = Vec::with_capacity(self.rule.features.len());
+                for c in &self.rule.features {
+                    let ctx = c.matches_file_scope(features, needle, matched_rules)?;
+                    ctxs.push(ctx);
+                }
+                ctxs
+            }
             RuleScope::Function => {
                 let candidates = Self::candidates_for(
                     &self.rule.features,
@@ -227,22 +238,31 @@ impl Rule {
                     RuleScope::Function,
                 );
                 if candidates.is_empty() {
-                    return false;
+                    return None;
                 }
-                if let Some(slice) = candidates.as_slice() {
-                    slice.iter().any(|&idx| {
-                        let func = &features.function_scope[idx as usize];
-                        self.rule.features.iter().all(|c| {
+                let mut all_ctxs = Vec::new();
+                for_each_candidate!(candidates, features.function_scope, func, {
+                    let start_len = all_ctxs.len();
+                    let mut matched = true;
+                    for c in &self.rule.features {
+                        if let Some(ctx) =
                             c.matches_function_scope(func, features, needle, matched_rules)
-                        })
-                    })
-                } else {
-                    features.function_scope.iter().any(|func| {
-                        self.rule.features.iter().all(|c| {
-                            c.matches_function_scope(func, features, needle, matched_rules)
-                        })
-                    })
+                        {
+                            all_ctxs.push(ctx);
+                        } else {
+                            all_ctxs.truncate(start_len);
+                            matched = false;
+                            break;
+                        }
+                    }
+                    if matched && all_ctxs.len() >= Self::MAX_MATCH_CONTEXT_PER_RULE {
+                        break;
+                    }
+                });
+                if all_ctxs.is_empty() {
+                    return None;
                 }
+                all_ctxs
             }
             RuleScope::BasicBlock => {
                 let candidates = Self::candidates_for(
@@ -253,22 +273,31 @@ impl Rule {
                     RuleScope::BasicBlock,
                 );
                 if candidates.is_empty() {
-                    return false;
+                    return None;
                 }
-                if let Some(slice) = candidates.as_slice() {
-                    slice.iter().any(|&idx| {
-                        let block = &features.basic_block_scope[idx as usize];
-                        self.rule.features.iter().all(|c| {
+                let mut all_ctxs = Vec::new();
+                for_each_candidate!(candidates, features.basic_block_scope, block, {
+                    let start_len = all_ctxs.len();
+                    let mut matched = true;
+                    for c in &self.rule.features {
+                        if let Some(ctx) =
                             c.matches_basic_block_scope(block, features, needle, matched_rules)
-                        })
-                    })
-                } else {
-                    features.basic_block_scope.iter().any(|block| {
-                        self.rule.features.iter().all(|c| {
-                            c.matches_basic_block_scope(block, features, needle, matched_rules)
-                        })
-                    })
+                        {
+                            all_ctxs.push(ctx);
+                        } else {
+                            all_ctxs.truncate(start_len);
+                            matched = false;
+                            break;
+                        }
+                    }
+                    if matched && all_ctxs.len() >= Self::MAX_MATCH_CONTEXT_PER_RULE {
+                        break;
+                    }
+                });
+                if all_ctxs.is_empty() {
+                    return None;
                 }
+                all_ctxs
             }
             RuleScope::Instruction => {
                 let candidates = Self::candidates_for(
@@ -279,32 +308,98 @@ impl Rule {
                     RuleScope::Instruction,
                 );
                 if candidates.is_empty() {
-                    return false;
+                    return None;
                 }
-                if let Some(slice) = candidates.as_slice() {
-                    slice
-                        .iter()
-                        .flat_map(|&idx| {
-                            features.basic_block_scope[idx as usize].instructions.iter()
-                        })
-                        .any(|insn| {
-                            self.rule.features.iter().all(|c| {
-                                c.matches_instruction_scope(insn, features, needle, matched_rules)
-                            })
-                        })
-                } else {
-                    features
-                        .basic_block_scope
-                        .iter()
-                        .flat_map(|b| b.instructions.iter())
-                        .any(|insn| {
-                            self.rule.features.iter().all(|c| {
-                                c.matches_instruction_scope(insn, features, needle, matched_rules)
-                            })
-                        })
+                let mut all_ctxs = Vec::new();
+                for_each_candidate!(candidates, features.basic_block_scope, 'cand_insn, block, {
+                    for insn in block.instructions {
+                        let start_len = all_ctxs.len();
+                        let mut matched = true;
+                        for c in &self.rule.features {
+                            if let Some(ctx) = c.matches_instruction_scope(
+                                insn,
+                                features,
+                                needle,
+                                matched_rules,
+                            ) {
+                                all_ctxs.push(ctx);
+                            } else {
+                                all_ctxs.truncate(start_len);
+                                matched = false;
+                                break;
+                            }
+                        }
+                        if matched && all_ctxs.len() >= Self::MAX_MATCH_CONTEXT_PER_RULE {
+                            break 'cand_insn;
+                        }
+                    }
+                });
+                if all_ctxs.is_empty() {
+                    return None;
                 }
+                all_ctxs
             }
-        }
+        };
+
+        contexts.sort_unstable();
+        contexts.dedup();
+        contexts.truncate(Self::MAX_MATCH_CONTEXT_PER_RULE);
+        Some(contexts)
+    }
+
+    /// Evaluates whether the extracted features satisfy this rule's conditions, returning a boolean.
+    ///
+    /// Provides a fast-path boolean query for callers that do not require inspection
+    /// of concrete match context addresses or disassembly evidence.
+    ///
+    /// # Parameters
+    ///
+    /// - [`features`]: Extracted binary features from disassembler and structural analyzers.
+    /// - [`needle`]: Precomputed literal substring search index.
+    /// - `matched_rules`: Set of previously matched rule names used to resolve `match:` conditions.
+    ///
+    /// # Returns
+    ///
+    /// `true` if all top-level conditions in this rule are satisfied; otherwise `false`.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use rbat::core::{
+    ///   eval::Rule,
+    ///   features::FeatureSet,
+    ///   types::analysis::AnalysisResult,
+    ///   needle::NeedleIndex,
+    /// };
+    /// use ahash::AHashSet;
+    ///
+    /// let rule_yaml = r#"
+    /// rule:
+    ///   meta:
+    ///     name: boolean rule check
+    ///   features:
+    ///     - string: "malicious_string"
+    /// "#;
+    /// let rule = Rule::from_slice(rule_yaml.as_bytes()).unwrap();
+    /// let rules = vec![rule.clone()];
+    /// let result = AnalysisResult::default();
+    /// let features = FeatureSet::new(&result, &[]);
+    /// let needle = NeedleIndex::new(&rules);
+    /// let matched_rules = AHashSet::new();
+    ///
+    /// assert!(!rule.is_match(&features, &needle, &matched_rules));
+    /// ```
+    ///
+    /// [`features`]: FeatureSet
+    /// [`needle`]: NeedleIndex
+    #[inline]
+    pub fn is_match(
+        &self,
+        features: &FeatureSet,
+        needle: &NeedleIndex,
+        matched_rules: &AHashSet<&str>,
+    ) -> bool {
+        self.matches(features, needle, matched_rules).is_some()
     }
 
     /// Determines candidate indices for an arbitrary condition under the specified target scope.
@@ -322,17 +417,17 @@ impl Rule {
                     && features.indices.pattern_counts.is_empty()
                     && !features.basic_block_scope.is_empty()
                 {
-                    return Candidates::None;
+                    return Candidates::Unconstrained;
                 }
             }
             RuleScope::Function => {
                 if features.indices.pattern_to_functions.is_empty()
                     && !features.function_scope.is_empty()
                 {
-                    return Candidates::None;
+                    return Candidates::Unconstrained;
                 }
             }
-            _ => return Candidates::None,
+            _ => return Candidates::Unconstrained,
         }
 
         match cond {
@@ -345,7 +440,7 @@ impl Rule {
                             &features.indices.pattern_to_blocks
                         }
                         RuleScope::Function => &features.indices.pattern_to_functions,
-                        _ => return Candidates::None,
+                        _ => return Candidates::Unconstrained,
                     };
                     map.get(&id)
                         .map(|b| Candidates::Slice(b.as_slice()))
@@ -356,14 +451,14 @@ impl Rule {
             }
             RuleCondition::String { string } => {
                 if RuleCondition::parse_capa_regex(string).is_some() {
-                    Candidates::None
+                    Candidates::Unconstrained
                 } else if let Some(&id) = needle.lookup.get(string) {
                     let map = match scope {
                         RuleScope::BasicBlock | RuleScope::Instruction => {
                             &features.indices.pattern_to_blocks
                         }
                         RuleScope::Function => &features.indices.pattern_to_functions,
-                        _ => return Candidates::None,
+                        _ => return Candidates::Unconstrained,
                     };
                     map.get(&id)
                         .map(|b| Candidates::Slice(b.as_slice()))
@@ -379,7 +474,7 @@ impl Rule {
                             &features.indices.pattern_to_blocks
                         }
                         RuleScope::Function => &features.indices.pattern_to_functions,
-                        _ => return Candidates::None,
+                        _ => return Candidates::Unconstrained,
                     };
                     map.get(&id)
                         .map(|b| Candidates::Slice(b.as_slice()))
@@ -395,7 +490,7 @@ impl Rule {
                             &features.indices.pattern_to_blocks
                         }
                         RuleScope::Function => &features.indices.pattern_to_functions,
-                        _ => return Candidates::None,
+                        _ => return Candidates::Unconstrained,
                     };
                     map.get(&id)
                         .map(|b| Candidates::Slice(b.as_slice()))
@@ -413,7 +508,7 @@ impl Rule {
                     | CapaCharacteristic::GsAccess => {
                         Candidates::Slice(features.indices.characteristic_blocks(*characteristic))
                     }
-                    _ => Candidates::None,
+                    _ => Candidates::Unconstrained,
                 },
                 RuleScope::Instruction => match characteristic {
                     CapaCharacteristic::Nzxor
@@ -422,7 +517,7 @@ impl Rule {
                     | CapaCharacteristic::GsAccess => {
                         Candidates::Slice(features.indices.characteristic_blocks(*characteristic))
                     }
-                    _ => Candidates::None,
+                    _ => Candidates::Unconstrained,
                 },
                 RuleScope::Function => match characteristic {
                     CapaCharacteristic::TightLoop
@@ -434,20 +529,20 @@ impl Rule {
                     | CapaCharacteristic::GsAccess => Candidates::Slice(
                         features.indices.characteristic_functions(*characteristic),
                     ),
-                    _ => Candidates::None,
+                    _ => Candidates::Unconstrained,
                 },
-                _ => Candidates::None,
+                _ => Candidates::Unconstrained,
             },
             RuleCondition::Match { match_name } => {
                 if !matched_rules.contains(match_name.as_str()) {
                     Candidates::Slice(&[])
                 } else {
-                    Candidates::None
+                    Candidates::Unconstrained
                 }
             }
             RuleCondition::BasicBlockScope { conditions } => match scope {
                 RuleScope::BasicBlock | RuleScope::Instruction => {
-                    let mut best: Candidates<'a> = Candidates::None;
+                    let mut best: Candidates<'a> = Candidates::Unconstrained;
                     let mut min_len = usize::MAX;
 
                     for c in conditions {
@@ -481,7 +576,7 @@ impl Rule {
                     }
                     if !req_patterns.is_empty() {
                         let mut min_len = usize::MAX;
-                        let mut best: Candidates<'a> = Candidates::None;
+                        let mut best: Candidates<'a> = Candidates::Unconstrained;
                         for pat in req_patterns {
                             if let Some(funcs) = features.indices.pattern_to_functions.get(&pat) {
                                 if funcs.len() < min_len {
@@ -497,15 +592,15 @@ impl Rule {
                         }
                         best
                     } else {
-                        Candidates::None
+                        Candidates::Unconstrained
                     }
                 }
-                _ => Candidates::None,
+                _ => Candidates::Unconstrained,
             },
             RuleCondition::CallScope { conditions }
             | RuleCondition::InstructionScope { conditions } => match scope {
                 RuleScope::BasicBlock | RuleScope::Instruction => {
-                    let mut best: Candidates<'a> = Candidates::None;
+                    let mut best: Candidates<'a> = Candidates::Unconstrained;
                     let mut min_len = usize::MAX;
 
                     for c in conditions {
@@ -539,7 +634,7 @@ impl Rule {
                     }
                     if !req_patterns.is_empty() {
                         let mut min_len = usize::MAX;
-                        let mut best: Candidates<'a> = Candidates::None;
+                        let mut best: Candidates<'a> = Candidates::Unconstrained;
                         for pat in req_patterns {
                             if let Some(funcs) = features.indices.pattern_to_functions.get(&pat) {
                                 if funcs.len() < min_len {
@@ -555,13 +650,13 @@ impl Rule {
                         }
                         best
                     } else {
-                        Candidates::None
+                        Candidates::Unconstrained
                     }
                 }
-                _ => Candidates::None,
+                _ => Candidates::Unconstrained,
             },
             RuleCondition::And { and } => {
-                let mut best: Candidates<'a> = Candidates::None;
+                let mut best: Candidates<'a> = Candidates::Unconstrained;
                 let mut min_len = usize::MAX;
 
                 for c in and {
@@ -601,7 +696,7 @@ impl Rule {
                     if let Some(slice) = cand.as_slice() {
                         union.extend_from_slice(slice);
                     } else {
-                        return Candidates::None;
+                        return Candidates::Unconstrained;
                     }
                 }
                 union.sort_unstable();
@@ -610,7 +705,7 @@ impl Rule {
             }
             RuleCondition::Count { condition, count } => {
                 if *count == 0 {
-                    Candidates::None
+                    Candidates::Unconstrained
                 } else {
                     Self::candidate_indices_for_condition(
                         condition,
@@ -621,7 +716,7 @@ impl Rule {
                     )
                 }
             }
-            _ => Candidates::None,
+            _ => Candidates::Unconstrained,
         }
     }
 
@@ -634,7 +729,7 @@ impl Rule {
         matched_rules: &AHashSet<&str>,
         scope: RuleScope,
     ) -> Candidates<'a> {
-        let mut best: Candidates<'a> = Candidates::None;
+        let mut best: Candidates<'a> = Candidates::Unconstrained;
         let mut min_len = usize::MAX;
         for cond in conditions {
             let cand =
@@ -823,11 +918,13 @@ impl Rule {
     /// # Evaluation Strategy
     ///
     /// 1. **Pass 1 (Parallel Independent Evaluation)**: Rules without `match:` dependencies are evaluated
-    ///    concurrently in parallel via [`rayon`]. Satisfied rule names are gathered into a matched set.
+    ///    concurrently in parallel via [`rayon`]. Satisfied rule names and match contexts are gathered.
     /// 2. **Pass 2..N (Iterative Dependent Fixpoint)**: Remaining rules containing `match:` dependencies
     ///    are evaluated against the accumulated matched set. The loop continues until no new rules match.
-    /// 3. **Library Filtering**: Any rule marked with `lib: true` is treated strictly as an intermediate
-    ///    dependency and excluded from the returned metadata.
+    /// 3. **Match Context Extraction**: Rule evaluation collects triage details (VAs, mnemonics, operands,
+    ///    and resolved APIs) at match time without requiring secondary passes.
+    /// 4. **Library Filtering**: Any rule marked with `lib: true` is treated strictly as an intermediate
+    ///    dependency and excluded from the returned matches.
     ///
     /// # Parameters
     ///
@@ -837,7 +934,7 @@ impl Rule {
     ///
     /// # Returns
     ///
-    /// A vector of references to [`RuleMeta`] for all matching standalone rules.
+    /// A vector of [`RuleMatch`] instances for all matching standalone rules.
     ///
     /// # Examples
     ///
@@ -873,9 +970,10 @@ impl Rule {
         features: &FeatureSet,
         rules: &'rule [Self],
         needle: &NeedleIndex,
-    ) -> Vec<&'rule RuleMeta> {
+    ) -> Vec<RuleMatch<'rule>> {
         let mut matched_names: ahash::AHashSet<&str> = ahash::AHashSet::new();
-        let mut matched_indices: rustc_hash::FxHashSet<usize> = rustc_hash::FxHashSet::default();
+        let mut matches_by_index: ahash::AHashMap<usize, Vec<MatchContext>> =
+            ahash::AHashMap::new();
 
         // Partition rules into dependent (containing match:) vs independent rules
         let (dep_rules, indep_rules): (Vec<_>, Vec<_>) = rules
@@ -884,42 +982,122 @@ impl Rule {
             .partition(|(_, r)| r.has_match_dependency());
 
         // Pass 1: Evaluate all independent rules in parallel
-        let initial_matches: Vec<(usize, &'rule str)> = indep_rules
+        let initial_matches: Vec<(usize, &'rule str, Vec<MatchContext>)> = indep_rules
             .into_par_iter()
-            .filter(|(_, rule)| rule.matches(features, needle, &matched_names))
-            .map(|(i, rule)| (i, rule.rule.meta.name.as_str()))
+            .filter_map(|(i, rule)| {
+                rule.matches(features, needle, &matched_names)
+                    .map(|ctx| (i, rule.rule.meta.name.as_str(), ctx))
+            })
             .collect();
 
-        for (idx, name) in initial_matches {
-            matched_indices.insert(idx);
+        for (idx, name, ctx) in initial_matches {
+            matches_by_index.insert(idx, ctx);
             matched_names.insert(name);
         }
 
         // Pass 2..N: Iteratively evaluate only remaining dependent rules until fixpoint
         let mut pending_deps = dep_rules;
         while !pending_deps.is_empty() {
-            let (newly_matched, mut still_pending): (Vec<_>, Vec<_>) = pending_deps
+            let evaluated: Vec<(usize, &'rule Self, Option<Vec<MatchContext>>)> = pending_deps
                 .into_par_iter()
-                .partition(|(_, rule)| rule.matches(features, needle, &matched_names));
+                .map(|(i, rule)| {
+                    let m = rule.matches(features, needle, &matched_names);
+                    (i, rule, m)
+                })
+                .collect();
+
+            let mut newly_matched = Vec::new();
+            let mut still_pending = Vec::new();
+            for (i, rule, opt_ctx) in evaluated {
+                if let Some(ctx) = opt_ctx {
+                    newly_matched.push((i, rule, ctx));
+                } else {
+                    still_pending.push((i, rule));
+                }
+            }
 
             if newly_matched.is_empty() {
                 break;
             }
 
-            for (idx, rule) in newly_matched {
-                matched_indices.insert(idx);
+            for (idx, rule, ctx) in newly_matched {
+                matches_by_index.insert(idx, ctx);
                 matched_names.insert(rule.rule.meta.name.as_str());
             }
-            // Restore deterministic ordering after Rayon's unordered partition
-            still_pending.sort_unstable_by_key(|(i, _)| *i);
             pending_deps = still_pending;
         }
 
         rules
             .iter()
             .enumerate()
-            .filter(|(i, rule)| matched_indices.contains(i) && !rule.rule.meta.lib.unwrap_or(false))
-            .map(|(_, rule)| &rule.rule.meta)
+            .filter_map(|(i, rule)| {
+                if !rule.rule.meta.lib.unwrap_or(false) {
+                    matches_by_index.remove(&i).map(|match_context| RuleMatch {
+                        meta: &rule.rule.meta,
+                        match_context,
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Evaluates candidate rules against binary features and returns only matched [`RuleMeta`] references.
+    ///
+    /// Executes the complete two-tier parallel and iterative fixpoint evaluation via
+    /// [`Rule::evaluate`], then maps each [`RuleMatch`] to its borrowed metadata reference.
+    /// This provides backward-compatibility and zero-copy convenience for consumers that only
+    /// require rule classification without virtual address triage details.
+    ///
+    /// # Parameters
+    ///
+    /// - [`features`]: Extracted binary features from control-flow graphs, imports, and metadata.
+    /// - [`rules`]: Slice of candidate security rules to evaluate.
+    /// - [`needle`]: Precomputed literal search index for fast substring/mnemonic filtering.
+    ///
+    /// # Returns
+    ///
+    /// A vector of borrowed [`RuleMeta`] references for all matching standalone rules.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use rbat::core::{
+    ///   eval::Rule,
+    ///   features::FeatureSet,
+    ///   types::analysis::AnalysisResult,
+    ///   needle::NeedleIndex,
+    /// };
+    ///
+    /// let rule_yaml = r#"
+    /// rule:
+    ///   meta:
+    ///     name: meta evaluation sample
+    ///   features:
+    ///     - string: "target_string"
+    /// "#;
+    /// let rule = Rule::from_slice(rule_yaml.as_bytes()).unwrap();
+    /// let rules = vec![rule];
+    /// let result = AnalysisResult::default();
+    /// let features = FeatureSet::new(&result, &[]);
+    /// let needle = NeedleIndex::new(&rules);
+    ///
+    /// let matches = Rule::evaluate_meta(&features, &rules, &needle);
+    /// assert!(matches.is_empty());
+    /// ```
+    ///
+    /// [`features`]: FeatureSet
+    /// [`needle`]: NeedleIndex
+    /// [`rules`]: Rule
+    pub fn evaluate_meta<'rule>(
+        features: &FeatureSet,
+        rules: &'rule [Self],
+        needle: &NeedleIndex,
+    ) -> Vec<&'rule RuleMeta> {
+        Self::evaluate(features, rules, needle)
+            .into_iter()
+            .map(|m| m.meta)
             .collect()
     }
 }

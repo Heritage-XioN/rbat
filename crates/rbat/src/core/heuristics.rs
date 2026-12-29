@@ -11,9 +11,9 @@ use crate::core::{
     disassembler::InstructionInfo,
     types::{
         analysis::{CodeCaves, SectionRange},
-        result::RbatResult,
+        result::{RbatError, RbatResult},
     },
-    yarahandler::{YaraHandler, YaraMatches},
+    yarahandler::{EmbedYaraRule, YaraHandler, YaraMatches},
 };
 
 static SUSPICIOUS_STRINGS_RULES: OnceLock<yara::Rules> = OnceLock::new();
@@ -75,13 +75,13 @@ pub(crate) fn string_check<'buf>(
     buffer: &'buf [u8],
     section_ranges: &[SectionRange<'buf>],
 ) -> RbatResult<AHashMap<&'buf str, Vec<YaraMatches<'buf>>>> {
-    let handler = YaraHandler::new("suspicious_strings.yar".to_owned());
+    let file = EmbedYaraRule::get("suspicious_strings.yar")
+        .ok_or_else(|| RbatError::LoadEmbeddedAssetError("suspicious_strings.yar".to_string()))?;
     let rules = SUSPICIOUS_STRINGS_RULES.get_or_init(|| {
-        handler
-            .compile_yara_rule()
+        YaraHandler::compile_yara_rule(&file.data)
             .expect("Failed to compile embedded suspicious_strings.yar")
     });
-    let results = handler.scan_mem(rules, buffer, section_ranges)?;
+    let results = YaraHandler::scan_mem(rules, buffer, section_ranges)?;
     Ok(results)
 }
 
@@ -94,13 +94,13 @@ pub(crate) fn packer_sig_check<'buf>(
     buffer: &'buf [u8],
     section_ranges: &[SectionRange<'buf>],
 ) -> RbatResult<AHashMap<&'buf str, Vec<YaraMatches<'buf>>>> {
-    let handler = YaraHandler::new("packer_signatures.yar".to_owned());
+    let file = EmbedYaraRule::get("packer_signatures.yar")
+        .ok_or_else(|| RbatError::LoadEmbeddedAssetError("packer_signatures.yar".to_string()))?;
     let rules = PACKER_SIGNATURES_RULES.get_or_init(|| {
-        handler
-            .compile_yara_rule()
+        YaraHandler::compile_yara_rule(&file.data)
             .expect("Failed to compile embedded packer_signatures.yar")
     });
-    let results = handler.scan_mem(rules, buffer, section_ranges)?;
+    let results = YaraHandler::scan_mem(rules, buffer, section_ranges)?;
     Ok(results)
 }
 

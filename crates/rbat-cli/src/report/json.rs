@@ -47,11 +47,34 @@ mod tests {
         let dir = tempdir().unwrap();
         let out_path = dir.path().join("test_report.json");
 
-        let assessment = RiskAssessment::default();
+        let assessment = RiskAssessment {
+            score: 44,
+            severity: "Suspicious".to_string(),
+            findings: vec![Finding {
+                indicator: "test_indicator".to_string(),
+                description: "Test description".to_string(),
+                match_context: vec![MatchContext {
+                    address: 0x00401050,
+                    address_hex: "0x00401050".into(),
+                    scope: RuleScope::Instruction,
+                    mnemonic: Some("call".into()),
+                    op_str: Some("VirtualAlloc".into()),
+                    api_resolution: Some("VirtualAlloc".into()),
+                    function_name: Some("sub_401000".into()),
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
         let analysis = AnalysisResult::default();
 
         let result = generate_json_report(Path::new("test_bin"), &assessment, &analysis, &out_path);
         assert!(result.is_ok());
         assert!(out_path.exists());
+
+        let contents = std::fs::read_to_string(&out_path).unwrap();
+        assert!(contents.contains("match_context"));
+        assert!(contents.contains("0x00401050"));
+        assert!(contents.contains("VirtualAlloc"));
     }
 }

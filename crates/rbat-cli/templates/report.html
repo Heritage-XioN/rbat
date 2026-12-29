@@ -59,7 +59,12 @@
         <tbody>
             {% for finding in findings %}
             <tr>
-                <td><strong>{{ finding.indicator }}</strong></td>
+                <td>
+                    <strong>{{ finding.indicator }}</strong>
+                    {% if finding.address != "—" %}
+                    <br><span style="font-family: monospace; font-size: 0.85em; color: #a855f7;">{{ finding.address }}</span>
+                    {% endif %}
+                </td>
                 <td><span class="badge {{ finding.class }}">{{ finding.class_label }}</span></td>
                 <td>{{ finding.mappings }}</td>
                 <td>{{ finding.description }}</td>

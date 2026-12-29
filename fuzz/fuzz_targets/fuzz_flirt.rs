@@ -13,8 +13,8 @@ fuzz_target!(|data: &[u8]| {
     if data.len() >= 8 {
         let mut entry_points = FxHashSet::default();
         let base = 0x1000;
-        for chunk in data.chunks_exact(8) {
-            let addr = u64::from_le_bytes(chunk.try_into().unwrap());
+        for chunk in data.as_chunks::<8>().0 {
+            let addr = u64::from_le_bytes(*chunk);
             entry_points.insert(addr);
             if entry_points.len() >= 16 {
                 break;

@@ -1,2 +1,9 @@
 [alias]
 xtask = "run --package xtask --"
+
+[env]
+OPENSSL_INCLUDE_DIR = "/usr/include/openssl-3"
+OPENSSL_LIB_DIR = "/usr/lib/openssl-3"
+CFLAGS = "-I/usr/include/openssl-3"
+RUSTFLAGS = "-L/usr/lib/openssl-3"
+

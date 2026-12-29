@@ -30,6 +30,7 @@ pub fn generate_csv_report(
         "Severity",
         "Class",
         "Indicator",
+        "Addresses",
         "ATT&CK_IDs",
         "MBC_IDs",
         "Category",
@@ -59,6 +60,7 @@ pub fn generate_csv_report(
             "",
             "",
             "",
+            "",
             &hashes.md5,
             &hashes.sha1,
             &hashes.sha256,
@@ -68,6 +70,13 @@ pub fn generate_csv_report(
         ])?;
     } else {
         for finding in &assessment.findings {
+            let addrs = finding
+                .match_context
+                .iter()
+                .filter(|c| c.address != 0)
+                .map(|c| c.address_hex.as_str())
+                .collect::<Vec<_>>()
+                .join("|");
             wtr.write_record([
                 timestamp_str.as_str(),
                 filename_lossy.as_ref(),
@@ -76,6 +85,7 @@ pub fn generate_csv_report(
                 severity.as_str(),
                 finding.severity_class.label(),
                 finding.indicator.as_str(),
+                addrs.as_str(),
                 finding.attack_ids.join("|").as_str(),
                 finding.mbc_ids.join("|").as_str(),
                 finding.category.as_deref().unwrap_or(""),
@@ -117,6 +127,15 @@ mod tests {
                 mbc_ids: vec![],
                 category: Some("discovery".to_string()),
                 namespace: None,
+                match_context: vec![MatchContext {
+                    address: 0x00401050,
+                    address_hex: "0x00401050".into(),
+                    scope: RuleScope::Instruction,
+                    mnemonic: Some("rdtsc".into()),
+                    op_str: None,
+                    api_resolution: None,
+                    function_name: None,
+                }],
             }],
             recommendations: vec![],
             ..Default::default()
@@ -128,8 +147,10 @@ mod tests {
         assert!(out_path.exists());
 
         let contents = std::fs::read_to_string(&out_path).unwrap();
+        assert!(contents.contains("Addresses"));
         assert!(contents.contains("ATT&CK_IDs"));
         assert!(contents.contains("HIGH"));
         assert!(contents.contains("T1622"));
+        assert!(contents.contains("0x00401050"));
     }
 }

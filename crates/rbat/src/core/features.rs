@@ -442,7 +442,7 @@ impl<'buf> FeatureSet<'buf> {
         let mut strings = AHashSet::new();
         for instances in res.string_values.values() {
             for inst in instances {
-                let s: &str = inst.data.as_ref();
+                let s = inst.data();
                 if seen_raw.insert(s) {
                     if s.bytes().any(|b| b.is_ascii_uppercase()) {
                         strings.insert(s.to_ascii_lowercase());
@@ -1476,12 +1476,7 @@ mod tests {
         res.exports.push(20);
 
         // Setup Strings
-        let yara_match = YaraMatches {
-            offset: 0,
-            section: ".data",
-            length: 10,
-            data: "http://malicious.com".into(),
-        };
+        let yara_match = YaraMatches::new(0, ".data", 10, "http://malicious.com".into());
         res.string_values.insert("url", vec![yara_match]);
 
         // Setup Section Entropies
